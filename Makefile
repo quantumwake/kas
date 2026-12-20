@@ -80,32 +80,9 @@ perf: ## summarize request performance from the server log
 agent: ## run the agent REPL (ARGS="--yolo --workdir ~/proj")
 	@uv run python -m agent $(ARGS)
 
-test: ## run parser + protocol + characterization tests (no model needed)
-	@uv run python tests/test_parser.py
-	@uv run python tests/test_api.py
-	@uv run python tests/test_continuation.py
-	@uv run python tests/test_cache.py
-	@uv run python tests/test_kvpersist.py
-	@uv run python tests/test_tools.py
-	@uv run python tests/test_compaction.py
-	@uv run python tests/test_schema.py
-	@uv run python tests/test_files_resolver.py
-	@uv run python tests/test_bash.py
-	@uv run python tests/test_git.py
-	@uv run python tests/test_bm25.py
-	@uv run python tests/test_loop.py
-	@uv run python tests/test_commands.py
-	@uv run python tests/test_server_start.py
-	@uv run python tests/test_tui_smoke.py
-	@uv run python tests/test_ports.py
-	@uv run python tests/test_architecture.py
-	@uv run python tests/test_backends.py
-	@uv run python tests/test_version.py
-	@uv run python tests/test_mdui_gate.py
-	@uv run python tests/test_replay.py
-	@uv run python tests/test_confirm.py
-	@uv run python tests/test_ai_wellbeing.py
-	@uv run python tests/test_spec.py
+test: ## run every no-model test (live tests skip themselves)
+	@for t in tests/test_*.py; do case $$t in *test_scripts.py|*test_engine_live.py) continue;; esac; \
+		uv run python $$t || exit 1; done
 
 test-gpu: ## live engine test against a running server (start one first: make start)
 	@uv run python tests/test_engine_live.py

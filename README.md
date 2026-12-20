@@ -58,10 +58,14 @@ card; a dense 31B backs off to fit), Flash Attention on, and live GPU memory in
 ## Models
 
 - 🍎 **MLX** — default `mlx-community/Qwen3.6-27B-4bit`; switch live with `/model`.
+- 🦙 **Muse Glimmer 1.5** (Meta, 30B) — `kas serve --model
+  mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit`, ~20 GB. Text only for now. It always
+  reasons first; `KAS_REASONING_EFFORT=low|medium|high|xhigh` sets how much (default
+  medium). Build your own quant from Meta's weights with `scripts/convert_glimmer.py`.
 - 🟩 **GGUF** — any HF GGUF repo via `--model` (NVIDIA/CPU).
 
 Tool calls are parsed per family (qwen · llama · mistral · harmony · hermes ·
-deepseek · kimi · gemma), auto-detected from the chat template.
+deepseek · kimi · gemma · muse), auto-detected from the chat template.
 
 ## Flags & config
 
@@ -79,6 +83,48 @@ Env vars mirror the flags (`KAS_MODEL`, `KAS_BASE_URL`, `KAS_MAX_TOKENS`, …).
 GGUF tuning: `KAS_GGUF_QUANT`, `KAS_CTX` / `KAS_CTX_MAX`, `KAS_GPU_LAYERS`,
 `KAS_FLASH_ATTN`, `KAS_BACKEND`. Run `kas doctor` for a capability report.
 
+## Skills
+
+A skill is a folder with a `SKILL.md`: a short description plus instructions. The
+model sees the descriptions and loads a skill when one fits, or you run it yourself
+with `/<name> [args]`. Same format as Claude Code and opencode.
+
+```text
+.kas/skills/<name>/SKILL.md      this project   (.claude/skills works too)
+~/.kas/skills/<name>/SKILL.md    all your projects
+```
+
+`/skills` lists them. After adding one, use `/skills reload`. Example:
+[`examples/skills`](examples/skills).
+
+## Hooks
+
+Hooks run your own commands around what the agent does, to block, approve or check
+it. Put them in `~/.kas/settings.json`, or in a project's `.kas/settings.json`:
+
+```json
+{"hooks": {"PreToolUse": [
+  {"matcher": "bash", "hooks": [{"type": "command", "command": "python3 guard.py"}]}
+]}}
+```
+
+| Event | Runs | Can |
+|---|---|---|
+| `SessionStart` | with the first message | add context |
+| `UserPromptSubmit` | on each message you send | block it, add context |
+| `PreToolUse` | before a tool call | block, allow, ask you, change the arguments |
+| `PostToolUse` | after a tool call | send feedback to the model |
+| `Stop` | when the agent thinks it's done | send it back to work (3 times at most) |
+
+The command gets the event as JSON on stdin. Exit 0 continues; exit 2 blocks, and
+stderr tells the model why. A hook that crashes or times out gives a warning and
+does **not** block. `matcher` is a regex on the tool name (`bash`, `write_file`,
+`edit_file`, `apply_patch`, …).
+
+A project's hooks are **off until you approve them** (`/hooks`, then `/hooks trust`,
+or `kas hooks trust`), and any edit to the file needs a new approval. Hooks guard
+against mistakes; they aren't a sandbox. Example: [`examples/hooks`](examples/hooks).
+
 ## What makes it tick
 
 - **KV continuation** — agent turns prefill only the new tokens, not the whole
@@ -86,7 +132,7 @@ GGUF tuning: `KAS_GGUF_QUANT`, `KAS_CTX` / `KAS_CTX_MAX`, `KAS_GPU_LAYERS`,
 - **Per-thread caches + subagents** — the agent and each subagent get their own
   KV slot; delegate a subtask to a fresh context, only the report returns.
 - **Compaction + recall** — compaction triggers on falling decode tok/s; local
-  BM25 over code/docs/memory (`--rag`, offline) keeps it lossless.
+  BM25 over code/docs/memory (`--memory`, offline) keeps it lossless.
 - **Live + cancellable** — steer mid-task, `Esc` cancels even an in-flight
   prefill, `/model` hot-swaps the served model with no restart.
 
@@ -98,7 +144,7 @@ Architecture (hexagonal ports & adapters): [`docs/backends.md`](docs/backends.md
 
 | GPU | Backend | Models |
 |---|---|---|
-| 🍎 Apple Silicon | MLX | ✅ Qwen3.6-27B · gpt-oss-20b · Gemma 3/4 · Llama-3.2 · Mistral-7B |
+| 🍎 Apple Silicon | MLX | ✅ Muse-Glimmer-1.5-30B · Qwen3.6-27B · gpt-oss-20b · Gemma 3/4 · Llama-3.2 · Mistral-7B |
 | 🟩 NVIDIA A100 40 GB | llama.cpp · CUDA | ✅ Qwen3.6-27B-MTP @ 128 k · gemma-4-31B · 🟡 Qwen-AgentWorld-35B, GLM-5.2 |
 | 🖥️ Linux/macOS CPU | llama.cpp | ✅ Qwen2.5-0.5B (CI smoke) |
 
