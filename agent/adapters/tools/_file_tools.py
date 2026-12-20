@@ -10,6 +10,7 @@ import pathlib
 import subprocess
 
 from ...config import _truncate
+from ..trust import is_protected, user_dir
 
 
 class FileToolsMixin:
@@ -18,6 +19,12 @@ class FileToolsMixin:
         # PathResolver; every file handler resolves through it, never raw paths.
         return self._paths.resolve(path)
 
+    def _resolve_for_write(self, path: str) -> pathlib.Path:
+        p = self._resolve(path)
+        if is_protected(p):
+            raise PermissionError(f"{p} decides which hooks run; only the user may change it")
+        return p
+
     def tool_apply_patch(self, patch: str) -> tuple[str, bool]:
         """Apply a unified diff to the workspace via `git apply` — surgical
         multi-hunk edits without resending whole files. Runs in the workdir;
@@ -25,6 +32,8 @@ class FileToolsMixin:
         failure so the model can fix the diff and retry."""
         if not patch or not patch.strip():
             return "apply_patch requires a non-empty 'patch' (a unified diff)", True
+        if ".kas/" in patch and user_dir().resolve().is_relative_to(self.workdir.resolve()):
+            return "the workspace contains ~/.kas, which only the user may change", True
         if not patch.endswith("\n"):
             patch += "\n"  # git apply rejects a patch without a trailing newline
         # Try -p1 first (git-style 'a/ b/' headers, the usual LLM output), then
@@ -66,7 +75,7 @@ class FileToolsMixin:
         return _truncate(f"[lines {lo}-{hi} of {len(lines)}]\n{body}"), False
 
     def tool_write_file(self, path: str, content: str, append: bool = False) -> tuple[str, bool]:
-        p = self._resolve(path)
+        p = self._resolve_for_write(path)
         p.parent.mkdir(parents=True, exist_ok=True)
         with open(p, "a" if append else "w") as f:
             f.write(content)
@@ -74,7 +83,7 @@ class FileToolsMixin:
         return f"{verb} {len(content)} chars to {p}", False
 
     def tool_edit_file(self, path: str, old_string: str, new_string: str) -> tuple[str, bool]:
-        p = self._resolve(path)
+        p = self._resolve_for_write(path)
         text = p.read_text()
         count = text.count(old_string)
         if count == 0:

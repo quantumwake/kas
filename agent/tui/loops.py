@@ -11,6 +11,7 @@ import httpx
 from rich.text import Text
 
 from agent import main as core
+from agent.core.hooks import admit_prompt
 
 
 class WorkerLoops:
@@ -102,6 +103,9 @@ class WorkerLoops:
                             }
                         )
                 else:
+                    task = admit_prompt(self.runner.hooks, self.io, task)
+                    if task is None:
+                        continue
                     messages.append({"role": "user", "content": self.user_content(task)})
                 core.agent_turn(
                     self.client,
@@ -114,9 +118,11 @@ class WorkerLoops:
                     viz=self.viz.header(),
                 )
                 # steering submitted after the final response starts a new turn
-                leftovers = self.io.drain_steers()
-                while leftovers:
-                    messages.append({"role": "user", "content": "\n".join(leftovers)})
+                while leftovers := self.io.drain_steers():
+                    late = admit_prompt(self.runner.hooks, self.io, "\n".join(leftovers))
+                    if late is None:
+                        continue
+                    messages.append({"role": "user", "content": late})
                     core.agent_turn(
                         self.client,
                         messages,
@@ -126,7 +132,6 @@ class WorkerLoops:
                         max_tokens=self.max_tokens,
                         store=self.store,
                     )
-                    leftovers = self.io.drain_steers()
                 if self.tts_on:
                     self._speak_last_reply(messages)
             except anthropic.APIError as exc:

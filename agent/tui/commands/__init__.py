@@ -17,6 +17,7 @@ from .converse import ConverseCommand
 from .ctx import CtxCommand
 from .fx import FxCommand
 from .help import HelpCommand
+from .hooks import HooksCommand
 from .image import ImageCommand
 from .kv import KvCommand
 from .listen import ListenCommand
@@ -28,6 +29,7 @@ from .sandbox import SandboxCommand
 from .say import SayCommand
 from .self_skill import SelfSkillCommand
 from .show import ShowCommand
+from .skills import SkillsCommand
 from .spec import SpecCommand
 from .stats import StatsCommand
 from .status import StatusCommand
@@ -47,6 +49,8 @@ REGISTRY = [
     ModelCommand(),
     CompactCommand(),
     SelfSkillCommand(),
+    SkillsCommand(),
+    HooksCommand(),
     AiWellbeingCommand(),
     SpecCommand(),
     YoloCommand(),
@@ -112,7 +116,7 @@ class CommandHandler:
             text = f"{text}\n\n{blob}" if text else blob
         self._submit_message(text)
 
-    def _submit_message(self, text: str) -> None:
+    def _submit_message(self, text: str, typed: bool = True) -> None:
         """Send a finished user message: steer it in if the agent is busy, else
         start a new turn. Shared by the input router and the Composer."""
         if self.busy:
@@ -121,7 +125,8 @@ class CommandHandler:
                 Text("[queued steering — applies at the next tool boundary]", style="magenta")
             )
             return
-        text = self._capture_dropped_images(text)
+        if typed:  # a skill's own text may mention image files; leave it alone
+            text = self._capture_dropped_images(text)
         preview = text.splitlines()[0][:80] + (" …" if "\n" in text or len(text) > 80 else "")
         if getattr(self, "_mdui_rule", False):  # gated; default OFF
             self.turn_rule("you", "#3fb950")
@@ -168,4 +173,10 @@ class CommandHandler:
             if arg is not None:
                 cmd.run(self, arg)
                 return
+        # Not a command: maybe a skill (commands win, so a skill can't shadow one).
+        name, _, arg = text[1:].partition(" ")
+        prompt = self.runner.skills.render(name, arg.strip())
+        if prompt is not None:
+            self._submit_message(prompt, typed=False)
+            return
         _HELP.run(self, "")

@@ -17,6 +17,7 @@ sys.path.insert(0, ".")
 import agent.core.loop as loopmod
 from agent.core.context import ContextState
 from agent.core.loop import agent_turn
+from agent.ports.hooks import NoHooks, Verdict
 
 # --- fake Anthropic streaming client ---------------------------------------
 
@@ -174,11 +175,15 @@ class FakeRunner:
         self.persist_kv = False
         # valve off keeps classify_compaction at "none" in these tests
         self.ctx = ContextState(context_limit=200_000, compact_at=120_000, tps_valve=False)
+        self.hooks = NoHooks()
         self._outputs = outputs or {}
         self.runs: list[tuple[str, dict]] = []
         self.checkpoints: list[str] = []
 
-    def run(self, name: str, args: dict) -> tuple[str, bool]:
+    def skills_for_model(self) -> list:
+        return []
+
+    def run(self, name: str, args: dict, approved: bool = False) -> tuple[str, bool]:
         self.runs.append((name, args))
         return self._outputs.get(name, ("ok", False))
 
@@ -283,5 +288,18 @@ assert seen == [("report: fine", 0)], seen  # parent not sampled yet, and not th
 assert runner.ctx.last_input_tokens == 5_100
 assert len(runner.ctx.tps_window) == 2  # the parent's two turns only
 print("subagent keeps its own context state: OK")
+
+# 8. a Stop hook sends the agent back to work, but not forever
+runner = FakeRunner()
+stops = []
+runner.hooks.run = lambda event, **kw: (
+    stops.append(kw["stop_hook_active"]) or Verdict("deny", "run the tests")
+    if event == "Stop"
+    else Verdict()
+)
+messages, io, _ = _run([text_turn("done")] * 4, runner=runner)
+assert stops == [False, True, True], stops  # then the 4th "done" is accepted
+assert sum("run the tests" in str(m["content"]) for m in messages if m["role"] == "user") == 3
+print("Stop hook bounded: OK")
 
 print("all loop tests passed")

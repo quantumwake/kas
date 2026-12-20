@@ -47,6 +47,27 @@ SUBAGENT_TOOL: dict = {
     },
 }
 
+
+def skill_tool(skills) -> dict:
+    """The `skill` tool, with the available skills listed in its description."""
+    listing = "\n".join(f"- {s.name}: {s.description}" for s in skills)
+    return {
+        "name": "skill",
+        "description": (
+            "Load a skill: tested instructions for a kind of task. When one below fits "
+            "what you are about to do, load it FIRST and follow it.\n" + listing
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "A skill name from the list"},
+                "args": {"type": "string", "description": "What to apply it to (optional)"},
+            },
+            "required": ["name"],
+        },
+    }
+
+
 # Opt-in network tools (off unless --net / KAS_NET): web search + fetch. kas is
 # offline by default — these are the only things that leave the machine.
 WEB_TOOLS: list[dict] = [

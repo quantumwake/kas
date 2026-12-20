@@ -9,13 +9,20 @@ into the registry in Phase 3 and are covered there.
 Run:  uv run python tests/test_commands.py
 """
 
+import pathlib
 import queue
 import sys
+import tempfile
 import types
 
 sys.path.insert(0, ".")
 
+from agent.adapters.skills import SkillStore
 from agent.tui.commands import CommandHandler
+
+WORK = pathlib.Path(tempfile.mkdtemp())
+(WORK / ".kas/skills/review").mkdir(parents=True)
+(WORK / ".kas/skills/review/SKILL.md").write_text("Review $ARGUMENTS carefully.")
 
 
 class FakeRunner:
@@ -24,6 +31,7 @@ class FakeRunner:
         self.rag = True
         self.net = False
         self.art = False
+        self.skills = SkillStore(WORK)
 
 
 class FakeIO:
@@ -177,5 +185,12 @@ for command, cap in (
     command.run(_app, "install")
     assert _installed == [cap], (type(command).__name__, _installed, cap)
 print("modality `install` routing: OK")
+
+# /<skill> args: rendered and queued as a message; unknown names still show help
+app = fire(FakeApp(), "/review a.py")
+assert "Review a.py carefully." in app.msg_q.get_nowait()
+app = fire(FakeApp(), "/nope")
+assert app.msg_q.empty() and any("commands" in w for w in app.writes)
+print("/<skill> dispatch: OK")
 
 print("all command tests passed")

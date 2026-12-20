@@ -73,7 +73,7 @@ class BashToolsMixin:
                 "bash_kill before starting a new one.",
                 True,
             )
-        if not self.yolo:
+        if not self.yolo and not self._approved:
             answer = self.io.confirm(command)
             if answer is None:
                 return (

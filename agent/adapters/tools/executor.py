@@ -12,6 +12,8 @@ module of their own.
 import pathlib
 
 from ...core.context import ContextState
+from ..hooks import HookRunner
+from ..skills import SkillStore
 from ..workspace.git import GitWorkspace
 from ._bash_tools import BashToolsMixin
 from ._file_tools import FileToolsMixin
@@ -70,6 +72,9 @@ class ToolRunner(BashToolsMixin, FileToolsMixin, ImageToolsMixin, VideoToolsMixi
         self.detached: list[BashSession] = []  # left running by the silent-wait escape
         self.mutated = False  # any tool may have changed files this turn
         self._paths = PathResolver(workdir, sandbox=sandbox)
+        self.hooks = HookRunner(workdir, io)
+        self.skills = SkillStore(workdir)
+        self._approved = False  # a hook already cleared the current call
         self.memory = Memory(workdir)  # pluggable recall backends (bm25 today)
         self.git = GitWorkspace(workdir, io, force_checkpoint=checkpoint)
         self.persist_kv = True  # send the session dir so the server persists KV (/kv)
@@ -110,8 +115,12 @@ class ToolRunner(BashToolsMixin, FileToolsMixin, ImageToolsMixin, VideoToolsMixi
 
     # -- dispatch -------------------------------------------------------------
 
-    def run(self, name: str, args: dict) -> tuple[str, bool]:
+    def skills_for_model(self) -> list:
+        return self.skills.for_model()
+
+    def run(self, name: str, args: dict, approved: bool = False) -> tuple[str, bool]:
         """Returns (output, is_error)."""
+        self._approved = approved
         try:
             handler = getattr(self, f"tool_{name}", None)
             if handler is None:
@@ -129,6 +138,13 @@ class ToolRunner(BashToolsMixin, FileToolsMixin, ImageToolsMixin, VideoToolsMixi
             return output, is_error
         except Exception as exc:  # surface errors to the model, don't crash
             return f"{type(exc).__name__}: {exc}", True
+
+    def tool_skill(self, name: str, args: str = "") -> tuple[str, bool]:
+        # Checked against what the model was offered: a user-only skill isn't.
+        offered = [s.name for s in self.skills_for_model()]
+        if name not in offered:
+            return f"no skill named {name!r}. Available: {', '.join(offered) or 'none'}", True
+        return self.skills.render(name, args) or "", False
 
     # -- opt-in tools ---------------------------------------------------------
 

@@ -18,10 +18,13 @@ import anthropic
 import httpx
 
 from . import config
+from .adapters.hooks import HookRunner
+from .adapters.skills import SkillStore
 from .adapters.storage.filesystem import SessionStore
 from .adapters.tools.executor import ToolRunner
 from .adapters.ui.console import ConsoleIO
 from .config import served_info
+from .core.hooks import admit_prompt
 from .core.loop import agent_turn
 
 
@@ -422,7 +425,7 @@ def _run_plain_repl(client, io, runner, store, messages: list, workdir, resume_h
             elif user == "/ctx" or user.startswith("/ctx "):
                 from agent.core.compaction import ctx_command
 
-                print(ctx_command(runner, user[len("/ctx") :]))
+                print(ctx_command(runner.ctx, user[len("/ctx") :]))
             elif user == "/art":
                 runner.art = not runner.art
                 print(
@@ -457,19 +460,39 @@ def _run_plain_repl(client, io, runner, store, messages: list, workdir, resume_h
                 finally:
                     store.save_transcript(messages, config.MODEL)
                 continue
+            elif (name := user[1:].split(" ", 1)[0]) in runner.skills.skills:
+                prompt = runner.skills.render(name, user[len(name) + 1 :].strip())
+                _repl_turn(client, io, runner, store, messages, prompt)
             else:
                 print(
-                    "commands: /yolo  /ctx [<tokens>|max|auto|valve on|valve off]  "
+                    "commands: /<skill>  /yolo  /ctx [<tokens>|max|auto|valve on|valve off]  "
                     "/kv  /art  /status  /ai-wellbeing  exit"
                 )
             continue
-        messages.append({"role": "user", "content": user})
-        try:
-            agent_turn(client, messages, runner, io, store=store)
-        except anthropic.APIError as exc:
-            print(f"\n[api error] {exc}", file=sys.stderr)
-        finally:
-            store.save_transcript(messages, config.MODEL)
+        _repl_turn(client, io, runner, store, messages, user)
+
+
+def _repl_turn(client, io, runner, store, messages, text: str) -> None:
+    admitted = admit_prompt(runner.hooks, io, text)
+    if admitted is None:
+        return
+    messages.append({"role": "user", "content": admitted})
+    try:
+        agent_turn(client, messages, runner, io, store=store)
+    except anthropic.APIError as exc:
+        print(f"\n[api error] {exc}", file=sys.stderr)
+    finally:
+        store.save_transcript(messages, config.MODEL)
+
+
+def _hooks_main(argv: list[str]) -> int:
+    """`kas hooks [trust]` / `kas skills`: inspect without starting a session."""
+    runner = HookRunner(pathlib.Path.cwd(), ConsoleIO(config.BASE_URL))
+    print("\n".join(runner.describe()))
+    if argv[:1] == ["trust"]:
+        # Shown first, then approved: the same bytes, read once.
+        print("trusted" if runner.trust_project() else "nothing waiting for approval")
+    return 0
 
 
 def main() -> None:
@@ -485,6 +508,11 @@ def main() -> None:
         from scripts.models import main as models_main
 
         sys.exit(models_main(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == "hooks":
+        sys.exit(_hooks_main(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == "skills":
+        print("\n".join(SkillStore(pathlib.Path.cwd()).describe()))
+        return
     if len(sys.argv) > 1 and sys.argv[1] == "agent":
         del sys.argv[1]  # strip so the agent parser sees the rest
 
@@ -570,7 +598,13 @@ def main() -> None:
             art=args.art,
         )
         print_console(model=config.MODEL, extra=f"workdir {workdir} · yolo {args.yolo}")
-        messages.append({"role": "user", "content": " ".join(args.task)})
+        runner.hooks.session_id = store.id
+        for line in runner.hooks.warnings():
+            io.notice(f"[{line}]")
+        task = admit_prompt(runner.hooks, io, " ".join(args.task))
+        if task is None:
+            sys.exit(1)
+        messages.append({"role": "user", "content": task})
         try:
             agent_turn(client, messages, runner, io, store=store)
         finally:
@@ -614,6 +648,11 @@ def main() -> None:
         rag=args.memory,
         context_limit=context_limit,
         sandbox=args.sandbox,
+        compact_at=config.COMPACT_AT,
+        art=args.art,
     )
     print_console(model=config.MODEL, extra=f"workdir {workdir} · yolo {args.yolo}")
+    runner.hooks.session_id = store.id
+    for line in runner.hooks.warnings():
+        io.notice(f"[{line}]")
     _run_plain_repl(client, io, runner, store, messages, workdir, print_resume_hint)

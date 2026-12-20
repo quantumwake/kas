@@ -14,6 +14,7 @@ from .. import config
 from ..config import _truncate
 from .compaction import classify_compaction, run_compaction
 from .context import ContextState
+from .hooks import MAX_STOP_BLOCKS, admit_prompt, run_tool
 from .prompts import ROUND_WRAPUP_NOTE, SUBAGENT_HINT, SYSTEM, TRUNCATION_NOTE
 from .subagent import SubagentIO
 from .toolspec import (
@@ -24,6 +25,7 @@ from .toolspec import (
     SUBAGENT_TOOL,
     TOOLS,
     WEB_TOOLS,
+    skill_tool,
 )
 from .transcript import turn_label
 
@@ -116,6 +118,8 @@ def select_tools(runner, is_subagent: bool) -> list:
         tools += WEB_TOOLS
     if getattr(runner, "art", False):
         tools += IMAGE_TOOLS
+    if skills := runner.skills_for_model():
+        tools.append(skill_tool(skills))
     return tools
 
 
@@ -181,15 +185,15 @@ def _execute_tool_calls(
         if block.type != "tool_use":
             continue
         io.tool_call(block.name, block.input)
-        if block.name == "subagent":
+
+        def execute(args: dict, approved: bool, name: str = block.name) -> tuple[str, bool]:
+            if name != "subagent":
+                return runner.run(name, args, approved)
             if is_subagent:
-                output, is_error = "subagents cannot spawn subagents", True
-            else:
-                output, is_error = run_subagent(
-                    client, runner, io, model, max_tokens, block.input, parent_thread=thread
-                )
-        else:
-            output, is_error = runner.run(block.name, block.input)
+                return "subagents cannot spawn subagents", True
+            return run_subagent(client, runner, io, model, max_tokens, args, parent_thread=thread)
+
+        output, is_error = run_tool(runner.hooks, io, block.name, block.input, execute)
         io.tool_result(output, is_error)
         results.append(
             {
@@ -200,6 +204,12 @@ def _execute_tool_calls(
             }
         )
     return results
+
+
+def _drain_steers(runner, io) -> list[dict]:
+    """Messages the user typed mid-run, as content blocks (hooks see them too)."""
+    admitted = (admit_prompt(runner.hooks, io, s) for s in io.drain_steers())
+    return [{"type": "text", "text": f"[user steering message] {s}"} for s in admitted if s]
 
 
 def agent_turn(
@@ -256,6 +266,7 @@ def agent_turn(
     rounds = 0
     reconnects = 0  # consecutive dropped-connection retries for the current turn
     compact_pending = False  # a soft compaction is owed; flush it at a safe boundary
+    stop_blocks = 0  # times a Stop hook has sent the agent back to work
     while True:
         rounds += 1
         if max_rounds is not None and rounds > max_rounds:
@@ -305,9 +316,7 @@ def agent_turn(
                 io.notice("[paused — partial output kept; resume to continue]")
                 return
             io.notice("[response interrupted — partial output kept]")
-            steers = [
-                {"type": "text", "text": f"[user steering message] {s}"} for s in io.drain_steers()
-            ]
+            steers = _drain_steers(runner, io)
             if steers:
                 io.notice(f"[injecting {len(steers)} steering message(s)]")
                 messages.append({"role": "user", "content": steers})
@@ -334,9 +343,7 @@ def agent_turn(
             if sha:
                 io.notice(f"[checkpoint {sha}]")
 
-        steers = [
-            {"type": "text", "text": f"[user steering message] {s}"} for s in io.drain_steers()
-        ]
+        steers = _drain_steers(runner, io)
         if steers:
             io.notice(f"[injecting {len(steers)} steering message(s)]")
 
@@ -352,6 +359,13 @@ def agent_turn(
         # Sample decode-rate + context size for the compaction policy and /ctx.
         ctx.record_turn(response.usage.input_tokens, io.last_decode_tps)
         level, reason = classify_compaction(ctx, response.usage.input_tokens, ctx.compact_at)
+
+        if not results and not steers and not is_subagent and stop_blocks < MAX_STOP_BLOCKS:
+            v = runner.hooks.run("Stop", stop_hook_active=stop_blocks > 0)
+            if v.decision == "deny":
+                stop_blocks += 1
+                io.notice(f"[a Stop hook sent the agent back to work: {v.reason[:200]}]")
+                steers = [{"type": "text", "text": f"[stop hook] {v.reason or 'not done yet'}"}]
 
         if not results and not steers:
             # Turn boundary: the model stopped calling tools — the SAFE place to

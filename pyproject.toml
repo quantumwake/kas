@@ -15,6 +15,7 @@ dependencies = [
     "anthropic>=0.109",
     "huggingface-hub",
     "textual>=8.2.7",
+    "pyyaml>=6.0",        # SKILL.md frontmatter
     "psutil>=5.9",        # cpu/ram/disk/net for the /stats panel (core)
 ]
 # NOTE: voice (mlx-whisper), vision (mlx-vlm), etc. are OPTIONAL extras below —

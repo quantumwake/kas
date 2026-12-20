@@ -155,6 +155,7 @@ class AgentApp(CommandHandler, StatsPanel, WorkerLoops, App):
             art=art,
         )
         self.store = store or core.SessionStore(workdir)
+        self.runner.hooks.session_id = self.store.id
         self.msg_q: queue.Queue[str | None] = queue.Queue()
         self.busy = False
         self.fx_mode = "idle"  # current state, drives the ambient FxBar animation
@@ -463,6 +464,8 @@ class AgentApp(CommandHandler, StatsPanel, WorkerLoops, App):
                 style="#cc7000",
             )
         )
+        for line in self.runner.hooks.warnings():
+            self.body_write(Text(line, style="yellow"))
         if self.messages:
             self.turns = len(self.messages)
             self.body_write(

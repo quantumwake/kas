@@ -1225,6 +1225,7 @@ dependencies = [
     { name = "huggingface-hub", version = "1.33.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'darwin'" },
     { name = "mlx-lm", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'" },
     { name = "psutil" },
+    { name = "pyyaml" },
     { name = "textual" },
     { name = "uvicorn" },
 ]
@@ -1310,6 +1311,7 @@ requires-dist = [
     { name = "psutil", specifier = ">=5.9" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.2" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0" },
+    { name = "pyyaml", specifier = ">=6.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = "==0.12.1" },
     { name = "sqlite-vec", marker = "extra == 'memory'", specifier = ">=0.1" },
     { name = "textual", specifier = ">=8.2.7" },
