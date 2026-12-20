@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/icon.svg" alt="K.A.S — Kasra's Agentic Shell" width="160" />
+  <img src="docs/screenshot-agent.svg" alt="kas runs a failing test, fixes the bug and runs it again, using a local model" width="760" />
 </p>
 
 <p align="center">
@@ -59,7 +59,9 @@ card; a dense 31B backs off to fit), Flash Attention on, and live GPU memory in
 
 - 🍎 **MLX** — default `mlx-community/Qwen3.6-27B-4bit`; switch live with `/model`.
 - 🦙 **Muse Glimmer 1.5** (Meta, 30B) — `kas serve --model
-  mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit`, ~20 GB. Text only for now. It always
+  mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit`, ~20 GB, or our
+  [8-bit](https://huggingface.co/krasaee/Muse-Glimmer-1.5-30B-MLX-8bit), closer to the
+  original but ~30 GB. Text only for now. It always
   reasons first; `KAS_REASONING_EFFORT=low|medium|high|xhigh` sets how much (default
   medium). Build your own quant from Meta's weights with `scripts/convert_glimmer.py`.
 - 🟩 **GGUF** — any HF GGUF repo via `--model` (NVIDIA/CPU).
@@ -144,6 +146,13 @@ quietly uses its own hosted model, and your files leave your machine.
   BM25 over code/docs/memory (`--memory`, offline) keeps it lossless.
 - **Live + cancellable** — steer mid-task, `Esc` cancels even an in-flight
   prefill, `/model` hot-swaps the served model with no restart.
+
+- **See what it's sure of** — `/viz heatmap` colours each word by the model's
+  confidence (green sure, red unsure):
+
+<p align="center">
+  <img src="docs/screenshot-heatmap.svg" alt="An answer in kas with each word coloured by the model's confidence" width="680" />
+</p>
 
 Architecture (hexagonal ports & adapters): [`docs/backends.md`](docs/backends.md).
 
