@@ -46,3 +46,24 @@ finally:
 print("idle/waiting + kill: OK")
 
 print("all bash tests passed")
+
+# A detached shell keeps being read (a full PTY buffer would block it), and
+# runner.close() stops it.
+import tempfile  # noqa: E402
+import time  # noqa: E402
+
+from agent.adapters.tools.executor import ToolRunner  # noqa: E402
+
+work = pathlib.Path(tempfile.mkdtemp())
+r = ToolRunner(work, yolo=True, io=object())
+sess = BashSession("yes | head -c 400000; touch done; sleep 60", work)
+sess.detach()
+r.detached.append(sess)
+deadline = time.time() + 10
+while not (work / "done").exists() and time.time() < deadline:
+    time.sleep(0.05)
+assert (work / "done").exists(), "detached process blocked on a full PTY"
+assert sess.alive()
+r.close()
+assert not sess.alive() and r.detached == []
+print("detached shell drained and closed: OK")

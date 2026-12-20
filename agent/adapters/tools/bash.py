@@ -9,6 +9,7 @@ import re
 import select
 import signal
 import subprocess
+import threading
 import time
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[=>()][B0]?")
@@ -97,6 +98,20 @@ class BashSession:
 
     def send(self, text: str) -> None:
         os.write(self.master, (text + "\n").encode())
+
+    def detach(self) -> None:
+        """Keep the process running unattended. Someone must go on reading the PTY:
+        once its buffer fills, the child blocks on its next write."""
+
+        def drain() -> None:
+            try:
+                while os.read(self.master, 65536):
+                    pass
+            except OSError:  # child gone, or close()d under us
+                pass
+            self.proc.wait()
+
+        threading.Thread(target=drain, daemon=True).start()
 
     def kill(self) -> None:
         try:

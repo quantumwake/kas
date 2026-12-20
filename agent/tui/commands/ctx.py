@@ -16,4 +16,4 @@ class CtxCommand(Command):
         from agent.core.compaction import ctx_command
 
         # arg is the raw remainder (e.g. " max"); ctx_command strips it.
-        app.body_write(Text(ctx_command(app.runner, arg), style="yellow"))
+        app.body_write(Text(ctx_command(app.runner.ctx, arg), style="yellow"))

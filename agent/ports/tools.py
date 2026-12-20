@@ -4,14 +4,17 @@ the workspace. Adapter: ToolRunner.
 
 from typing import Protocol, runtime_checkable
 
+from ..core.context import ContextState
+
 
 @runtime_checkable
 class ToolExecutor(Protocol):
     # opt-in capabilities the loop reads to decide which tool schemas to send
     net: bool
     rag: bool
-    # the model's native context window, for the overflow-safety compaction
-    context_limit: int | None
+    art: bool
+    persist_kv: bool  # ask the server to persist this session's KV (/kv)
+    ctx: ContextState  # the main agent's context/compaction state
 
     def run(self, name: str, args: dict) -> tuple[str, bool]:
         """Execute a tool; return (output, is_error)."""

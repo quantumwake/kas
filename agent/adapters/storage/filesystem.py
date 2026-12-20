@@ -6,11 +6,20 @@ silently lost).
 """
 
 import json
+import os
 import pathlib
 import secrets
 import time
 
 from ...core.transcript import jsonable
+
+
+def _write_json(path: pathlib.Path, data: dict, indent: int) -> None:
+    """Write-then-rename, so a crash mid-save can't destroy the previous copy."""
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=indent, ensure_ascii=False, default=str)
+    os.replace(tmp, path)
 
 
 class SessionStore:
@@ -34,21 +43,18 @@ class SessionStore:
         if first is not None:
             content = first["content"]
             title = (content if isinstance(content, str) else json.dumps(jsonable(content)))[:80]
-        with open(self.dir / self.TRANSCRIPT, "w") as f:
-            json.dump(
-                {
-                    "id": self.id,
-                    "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                    "model": model,
-                    "title": title,
-                    "paused": paused,
-                    "messages": jsonable(messages),
-                },
-                f,
-                indent=1,
-                ensure_ascii=False,
-                default=str,
-            )
+        _write_json(
+            self.dir / self.TRANSCRIPT,
+            {
+                "id": self.id,
+                "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "model": model,
+                "title": title,
+                "paused": paused,
+                "messages": jsonable(messages),
+            },
+            indent=1,
+        )
 
     @staticmethod
     def should_continue(messages: list, paused: bool) -> bool:
@@ -100,7 +106,10 @@ class SessionStore:
         path = pathlib.Path(workdir) / ".agent" / "sessions" / session_id / cls.TRANSCRIPT
         if not path.exists():
             return None, None
-        data = json.load(open(path))
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None, None  # unreadable: same as no such session
         store = cls(workdir, session_id=session_id)
         store.was_paused = bool(data.get("paused"))  # type: ignore[attr-defined]
         return store, data["messages"]
@@ -109,17 +118,14 @@ class SessionStore:
         self.dir.mkdir(parents=True, exist_ok=True)
         self.compactions += 1
         path = self.dir / f"compaction-{self.compactions:02d}.json"
-        with open(path, "w") as f:
-            json.dump(
-                {
-                    "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                    **meta,
-                    "summary": summary,
-                    "original_messages": jsonable(original_messages),
-                },
-                f,
-                indent=2,
-                ensure_ascii=False,
-                default=str,
-            )
+        _write_json(
+            path,
+            {
+                "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                **meta,
+                "summary": summary,
+                "original_messages": jsonable(original_messages),
+            },
+            indent=2,
+        )
         return path

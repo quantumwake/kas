@@ -60,8 +60,8 @@ class StatsPanel:
         t.append(self.model.split("/")[-1], style="bold #ffb000")
         t.append("  ")
         # context window usage
-        cl = s.get("context_length") or getattr(self.runner, "context_limit", None)
-        used = getattr(self.runner, "last_input_tokens", 0)
+        cl = s.get("context_length") or self.runner.ctx.context_limit
+        used = self.runner.ctx.last_input_tokens
         if cl:
             t.append("ctx ", style=L)
             t.append_text(self._gauge(used / cl))

@@ -11,11 +11,11 @@ Run:  uv run python tests/test_loop.py
 """
 
 import sys
-from collections import deque
 
 sys.path.insert(0, ".")
 
 import agent.core.loop as loopmod
+from agent.core.context import ContextState
 from agent.core.loop import agent_turn
 
 # --- fake Anthropic streaming client ---------------------------------------
@@ -168,19 +168,12 @@ class FakeIO:
 
 class FakeRunner:
     def __init__(self, outputs=None) -> None:
-        self.compact_at = 120_000
         self.rag = False
         self.net = False
         self.art = False
         self.persist_kv = False
-        self.context_limit = 200_000
-        self.hard_limit_frac = 0.85
-        self.compact_cooldown = 0
-        self.compact_floor = 0
-        self.tps_valve = False  # keep classify_compaction at "none" in these tests
-        self.tps_window = deque(maxlen=4)
-        self.tps_baseline = 0.0
-        self.last_input_tokens = 0
+        # valve off keeps classify_compaction at "none" in these tests
+        self.ctx = ContextState(context_limit=200_000, compact_at=120_000, tps_valve=False)
         self._outputs = outputs or {}
         self.runs: list[tuple[str, dict]] = []
         self.checkpoints: list[str] = []
@@ -272,5 +265,23 @@ assert any("interrupted" in n for n in io.notices), io.notices
 # the partial assistant content was preserved on the transcript
 assert messages[-1]["role"] == "assistant"
 print("interrupt keeps partial: OK")
+
+# 7. a subagent must not touch its parent's context state (it shares the runner)
+runner = FakeRunner()
+runner.ctx.tps_baseline, runner.ctx.compact_cooldown = 12.0, 3
+small = text_turn("report: fine")
+small["message"].usage = FakeUsage(input_tokens=7)
+parent = tool_turn("s1", "subagent", {"task": "look"})
+parent["message"].usage = FakeUsage(input_tokens=5_000)
+last = text_turn("done")
+last["message"].usage = FakeUsage(input_tokens=5_100)
+seen = []
+io = FakeIO()
+io.tool_result = lambda out, err: seen.append((out, runner.ctx.last_input_tokens))
+_run([parent, small, last], io=io, runner=runner)
+assert seen == [("report: fine", 0)], seen  # parent not sampled yet, and not the child's 7
+assert runner.ctx.last_input_tokens == 5_100
+assert len(runner.ctx.tps_window) == 2  # the parent's two turns only
+print("subagent keeps its own context state: OK")
 
 print("all loop tests passed")

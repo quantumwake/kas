@@ -63,9 +63,6 @@ class WorkerLoops:
             self.busy = True
             try:
                 if task == "\x00compact":
-                    extra = (core.RAG_TOOLS if self.runner.rag else []) + (
-                        core.WEB_TOOLS if self.runner.net else []
-                    )
                     core.compact_messages(
                         self.client,
                         messages,
@@ -73,7 +70,8 @@ class WorkerLoops:
                         self.model,
                         store=self.store,
                         max_tokens=self.max_tokens,
-                        tools=core.TOOLS + [core.SUBAGENT_TOOL] + extra,
+                        tools=core.select_tools(self.runner, is_subagent=False),
+                        persist_kv=self.runner.persist_kv,
                     )
                     continue
                 if task == "\x00self-skill":

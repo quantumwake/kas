@@ -41,12 +41,15 @@ class BashToolsMixin:
             # Break the livelock: leave it running (PTY child is its own session)
             # and free the shell so the agent can do something useful.
             cmd = sess.command
+            sess.detach()
+            self.detached.append(sess)  # still ours: runner.close() stops it
             self.session = None
             return (
                 _truncate(out)
                 + f"\n[no output across {waits} waits — left `{cmd}` running in the background "
-                "and freed the shell. If it's a server it's ready: use it (curl/open it) or run "
-                "other commands; if it's stuck, find and kill its PID. Do NOT bash_wait it again.]",
+                f"(PID {sess.proc.pid}) and freed the shell. "
+                "If it's a server it's ready: use it (curl/open it) or run "
+                "other commands; if it's stuck, kill that PID. Do NOT bash_wait it again.]",
                 False,
             )
         elif waits >= 2:

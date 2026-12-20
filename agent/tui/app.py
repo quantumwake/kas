@@ -485,8 +485,7 @@ class AgentApp(CommandHandler, StatsPanel, WorkerLoops, App):
     def on_unmount(self) -> None:
         self._alive = False
         self.msg_q.put(None)
-        if self.runner.session is not None:
-            self.runner.session.kill()
+        self.runner.close()
 
     # ---- UI-thread helpers ----
 

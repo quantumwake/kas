@@ -10,16 +10,12 @@ cache so the summary request is a near-instant cache hit, not a re-prefill.
 import anthropic
 
 from .. import config
+from .context import ContextState
 from .prompts import COMPACT_PROMPT, SUBAGENT_HINT, SYSTEM
 from .toolspec import SUBAGENT_TOOL, TOOLS
 
-# Fraction of the model's native window past which we MUST compact, even in the
-# middle of a tool-calling sequence — sailing past the trained positions yields
-# garbage. This is the hard ceiling; everything else is deferrable.
-HARD_LIMIT_FRAC = 0.85
 
-
-def classify_compaction(runner, input_tokens: int, compact_at: int):
+def classify_compaction(ctx: ContextState, input_tokens: int, compact_at: int):
     """Classify the compaction need as ("hard" | "soft" | "none", reason).
 
     - "hard": context-overflow — must compact NOW, even mid-tool-call (overrides
@@ -28,106 +24,90 @@ def classify_compaction(runner, input_tokens: int, compact_at: int):
       turn boundary so we never interrupt a multi-step write. Respects cooldown.
     - "none": leave it.
     """
-    frac = getattr(runner, "hard_limit_frac", HARD_LIMIT_FRAC)
-    if runner.context_limit and input_tokens > int(frac * runner.context_limit):
-        return "hard", f"hard context limit ({input_tokens}/{runner.context_limit})"
-    if runner.compact_cooldown > 0:
+    if ctx.context_limit and input_tokens > int(ctx.hard_limit_frac * ctx.context_limit):
+        return "hard", f"hard context limit ({input_tokens}/{ctx.context_limit})"
+    if ctx.compact_cooldown > 0:
         return "none", ""
     # Relative decode-rate trigger: compact when decode has dropped well below the
     # model's OWN baseline (a growing context slowing it) — not below an absolute
     # tok/s, which mis-fires for an inherently-slow model sitting at its baseline.
-    w = runner.tps_window
+    w = ctx.tps_window
     frac = config.COMPACT_TPS_FRAC
-    baseline = getattr(runner, "tps_baseline", 0.0)
-    if frac and getattr(runner, "tps_valve", True) and baseline > 0 and len(w) >= 3:
+    if frac and ctx.tps_valve and ctx.tps_baseline > 0 and len(w) >= 3:
         smoothed = sum(w) / len(w)
-        if smoothed < baseline * frac:
+        if smoothed < ctx.tps_baseline * frac:
             return (
                 "soft",
-                f"decode {smoothed:.1f} tok/s < {frac:.0%} of {baseline:.1f} baseline",
+                f"decode {smoothed:.1f} tok/s < {frac:.0%} of {ctx.tps_baseline:.1f} baseline",
             )
-    if compact_at and (input_tokens - runner.compact_floor) > compact_at:
+    if compact_at and (input_tokens - ctx.compact_floor) > compact_at:
         return "soft", f"size {input_tokens} tok"
     return "none", ""
 
 
-def should_compact(runner, input_tokens: int, compact_at: int):
-    """Back-compat boolean wrapper around classify_compaction: (do, reason)."""
-    level, reason = classify_compaction(runner, input_tokens, compact_at)
-    return level != "none", reason
-
-
 def run_compaction(
-    client,
-    messages,
-    io,
-    model,
-    runner,
-    input_tokens,
-    reason,
-    *,
-    store=None,
-    thread="main",
-    max_tokens=16384,
-    tools=None,
-) -> None:
+    client, messages, io, model, ctx: ContextState, input_tokens, reason, **kw
+) -> bool:
     """Compact `messages` in place and reset the post-compaction bookkeeping
-    (floor / cooldown / decode-rate window)."""
+    (floor / cooldown / decode-rate window). False = the transcript was kept."""
     io.notice(f"[compaction trigger: {reason}]")
-    compact_messages(
-        client,
-        messages,
-        io,
-        model,
-        input_tokens,
-        store=store,
-        thread=thread,
-        max_tokens=max_tokens,
-        tools=tools,
-    )
-    summary_chars = len(messages[0]["content"]) if messages else 0
-    runner.compact_floor = summary_chars // 4 + 1000  # ~tokens + system/tools
-    runner.compact_cooldown = config.COMPACT_COOLDOWN
-    runner.tps_window.clear()  # post-compaction decode is fast; don't re-trigger on stale lows
+    done = compact_messages(client, messages, io, model, input_tokens, **kw)
+    # Cool down after a failure too, or a soft trigger would retry on every turn.
+    ctx.compact_cooldown = config.COMPACT_COOLDOWN
+    if done:
+        ctx.compact_floor = len(messages[0]["content"]) // 4 + 1000  # ~tokens + system/tools
+        ctx.tps_window.clear()  # post-compaction decode is fast; drop the stale lows
+    return done
 
 
 def _fmt_k(n: int | None) -> str:
     return f"{n / 1000:.0f}k" if n else ("0" if n == 0 else "?")
 
 
-def ctx_command(runner, arg: str) -> str:
+def ctx_command(ctx: ContextState, arg: str) -> str:
     """Handle `/ctx [<tokens>|max|auto|valve on|valve off]`: show or set the
     compaction policy live. Returns a status line. The hard limit is never
     exceeded — a numeric target is clamped to it."""
-    native = runner.context_limit
+    native = ctx.context_limit
     a = (arg or "").strip().lower()
     if a in ("max", "full"):
-        runner.compact_at = 0  # disable the soft size cap
-        runner.tps_valve = False  # disable the decode-speed valve -> ride to the hard limit
+        ctx.compact_at = 0  # disable the soft size cap
+        ctx.tps_valve = False  # disable the decode-speed valve -> ride to the hard limit
     elif a in ("auto", "default", "reset"):
-        runner.compact_at = config.COMPACT_AT
-        runner.tps_valve = True
+        ctx.compact_at = config.COMPACT_AT
+        ctx.tps_valve = True
     elif a in ("valve on", "on"):
-        runner.tps_valve = True
+        ctx.tps_valve = True
     elif a in ("valve off", "off"):
-        runner.tps_valve = False
+        ctx.tps_valve = False
     elif a:
         try:
             val = int(float(a[:-1]) * 1000) if a.endswith("k") else int(float(a))
         except ValueError:
             return f"usage: /ctx [<tokens>|max|auto|valve on|valve off] (got {arg.strip()!r})"
         if native:
-            val = min(val, int(runner.hard_limit_frac * native))  # never exceed the hard limit
-        runner.compact_at = max(0, val)
-    used = getattr(runner, "last_input_tokens", 0)
-    hard = int(runner.hard_limit_frac * native) if native else None
+            val = min(val, int(ctx.hard_limit_frac * native))  # never exceed the hard limit
+        ctx.compact_at = max(0, val)
+    used = ctx.last_input_tokens
+    hard = int(ctx.hard_limit_frac * native) if native else None
     pct = f" ({used * 100 // native}%)" if native and used else ""
-    soft = "off" if not runner.compact_at else _fmt_k(runner.compact_at)
+    soft = "off" if not ctx.compact_at else _fmt_k(ctx.compact_at)
     return (
         f"context: window {_fmt_k(native) if native else 'unknown'} · "
         f"using ~{_fmt_k(used)}{pct} · hard limit {_fmt_k(hard) if hard else 'n/a'} · "
-        f"soft-compact at {soft} · decode-valve {'on' if runner.tps_valve else 'off'}"
+        f"soft-compact at {soft} · decode-valve {'on' if ctx.tps_valve else 'off'}"
     )
+
+
+def _summary_request(messages: list) -> list:
+    """The transcript plus the compaction prompt, merged into the last user turn
+    (keeps the +2-message continuation shape); a new user message otherwise."""
+    prompt = {"type": "text", "text": COMPACT_PROMPT}
+    if messages and messages[-1].get("role") == "user":
+        content = messages[-1]["content"]
+        blocks = list(content) if isinstance(content, list) else [{"type": "text", "text": content}]
+        return [*messages[:-1], {"role": "user", "content": [*blocks, prompt]}]
+    return [*messages, {"role": "user", "content": COMPACT_PROMPT}]
 
 
 def compact_messages(
@@ -137,68 +117,72 @@ def compact_messages(
     model: str,
     tokens_now: int | None = None,
     store=None,
-    thread: str = "main",
+    thread: str | None = None,
     max_tokens: int = 16384,
     tools: list | None = None,
-) -> None:
+    system: str = f"{SYSTEM}\n\n{SUBAGENT_HINT}",
+    persist_kv: bool = True,
+) -> bool:
     """Replace the transcript with a model-written handoff summary.
 
     The summary request reuses the thread's existing KV cache: it sends the
     SAME system + tools as normal turns (so the continuation memo key matches)
-    and merges the compaction prompt into the trailing user turn (so the
-    request stays the +2-message shape continuation requires). That makes it a
+    and merges the compaction prompt into the trailing user turn. That makes it a
     near-instant cache hit instead of a full re-prefill of the transcript.
+
+    Returns False, leaving `messages` untouched, when no complete summary came
+    back: a long transcript is recoverable, one replaced by nothing is not.
     """
+    thread = thread or getattr(store, "id", None) or "main"
     io.notice(
         f"[compacting{f' {tokens_now} tokens' if tokens_now else ''} — "
         "summarizing, then context resets and decode speeds back up…]"
     )
+    headers = {"x-agent-thread": thread}
+    if persist_kv and getattr(store, "dir", None) is not None:
+        headers["x-agent-session-dir"] = str(store.dir)
 
-    # Merge the compaction prompt into the last user turn (keeps continuation
-    # shape); fall back to a new user message only if the last turn isn't user.
-    req_messages = list(messages)
-    if req_messages and req_messages[-1].get("role") == "user":
-        content = req_messages[-1]["content"]
-        blocks = list(content) if isinstance(content, list) else [{"type": "text", "text": content}]
-        req_messages[-1] = {
-            "role": "user",
-            "content": blocks + [{"type": "text", "text": COMPACT_PROMPT}],
-        }
-    else:
-        req_messages = req_messages + [{"role": "user", "content": COMPACT_PROMPT}]
+    def summarize(thinking: dict) -> str:
+        """One summary request; "" if it came back empty or cut off."""
+        io.stream_started()
+        response = None
+        announced = False
+        try:
+            with client.messages.stream(
+                model=model,
+                max_tokens=max_tokens,  # room for thinking AND the summary
+                system=system,
+                tools=tools if tools is not None else TOOLS + [SUBAGENT_TOOL],
+                thinking=thinking,
+                messages=_summary_request(messages),
+                extra_headers=headers,
+            ) as stream:
+                for event in stream:
+                    if event.type != "content_block_delta":
+                        continue
+                    if not announced:
+                        io.notice("[step 2/2: writing the handoff summary…]")
+                        announced = True
+                    # render the whole summary (and its reasoning) dimmed
+                    if event.delta.type == "thinking_delta":
+                        io.delta("thinking", event.delta.thinking)
+                    elif event.delta.type == "text_delta":
+                        io.delta("thinking", event.delta.text)
+                response = stream.get_final_message()
+        finally:
+            io.stream_finished(response.usage if response else None)
+        if response.stop_reason == "max_tokens":
+            return ""  # cut off: whatever it hadn't got to yet would be lost
+        return "\n".join(b.text for b in response.content if b.type == "text").strip()
 
-    io.stream_started()
-    response = None
-    announced = False
-    try:
-        with client.messages.stream(
-            model=model,
-            max_tokens=max_tokens,  # room for thinking AND the summary, or it cuts off mid-thought
-            system=f"{SYSTEM}\n\n{SUBAGENT_HINT}",  # must match normal turns for the cache key
-            tools=tools if tools is not None else TOOLS + [SUBAGENT_TOOL],
-            thinking={"type": "adaptive"},
-            messages=req_messages,
-            extra_headers=(
-                {"x-agent-thread": thread, "x-agent-session-dir": str(store.dir)}
-                if store is not None and getattr(store, "dir", None) is not None
-                else {"x-agent-thread": thread}
-            ),
-        ) as stream:
-            for event in stream:
-                if event.type != "content_block_delta":
-                    continue
-                if not announced:
-                    io.notice("[step 2/2: writing the handoff summary…]")
-                    announced = True
-                # render the whole summary (and its reasoning) dimmed
-                if event.delta.type == "thinking_delta":
-                    io.delta("thinking", event.delta.thinking)
-                elif event.delta.type == "text_delta":
-                    io.delta("thinking", event.delta.text)
-            response = stream.get_final_message()
-    finally:
-        io.stream_finished(response.usage if response else None)
-    summary = "\n".join(b.text for b in response.content if b.type == "text")
+    summary = summarize({"type": "adaptive"})
+    if not summary:
+        # Usually the whole budget went on reasoning, so ask again without it.
+        io.notice("[no complete summary — retrying without thinking]")
+        summary = summarize({"type": "disabled"})
+    if not summary:
+        io.notice("[compaction failed: no complete summary. The full context was kept]")
+        return False
     if store is not None:
         path = store.save_compaction(
             messages,
@@ -222,7 +206,4 @@ def compact_messages(
         f"[context compacted{f': {tokens_now} tokens → summary' if tokens_now else ''} — "
         "the next turn re-reads only the summary, then stays fast]"
     )
-
-
-# Back-compat aliases.
-_should_compact = should_compact
+    return True

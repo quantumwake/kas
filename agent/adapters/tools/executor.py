@@ -10,8 +10,8 @@ module of their own.
 """
 
 import pathlib
-from collections import deque
 
+from ...core.context import ContextState
 from ..workspace.git import GitWorkspace
 from ._bash_tools import BashToolsMixin
 from ._file_tools import FileToolsMixin
@@ -61,28 +61,17 @@ class ToolRunner(BashToolsMixin, FileToolsMixin, ImageToolsMixin, VideoToolsMixi
         self.io = io
         self.net = net  # web_search / web_fetch available only when True
         self.rag = rag  # recall tool available only when True
-        self.context_limit = context_limit  # model's native context window (overflow safety)
-        self.tps_window: deque = deque(maxlen=4)  # recent decode tok/s, for the trigger
-        self.tps_baseline = 0.0  # learned fast/low-context decode rate (relative trigger)
+        # The main agent's context/compaction state. It sits here because the UI
+        # commands reach it through the runner; subagents get their own.
+        self.ctx = ContextState(context_limit=context_limit)
+        if compact_at is not None:
+            self.ctx.compact_at = compact_at
         self.session: BashSession | None = None
+        self.detached: list[BashSession] = []  # left running by the silent-wait escape
         self.mutated = False  # any tool may have changed files this turn
         self._paths = PathResolver(workdir, sandbox=sandbox)
         self.memory = Memory(workdir)  # pluggable recall backends (bm25 today)
         self.git = GitWorkspace(workdir, io, force_checkpoint=checkpoint)
-        # context size right after the last compaction; auto-compaction
-        # triggers on GROWTH beyond this, not on an absolute threshold —
-        # otherwise post-compaction re-reads immediately re-trigger it
-        self.compact_floor = 0
-        self.compact_cooldown = 0  # turns remaining before compaction may fire again
-        # Compaction policy (mutable at runtime via the /ctx command):
-        from ...config import COMPACT_AT
-
-        self.compact_at = (
-            COMPACT_AT if compact_at is None else compact_at
-        )  # soft size cap (0 = off)
-        self.tps_valve = True  # decode-speed relief valve on/off
-        self.hard_limit_frac = 0.85  # fraction of native window that forces compaction
-        self.last_input_tokens = 0  # most recent prompt size, for /ctx display
         self.persist_kv = True  # send the session dir so the server persists KV (/kv)
         # Async media generation: tasks render off-thread so the loop never
         # waits. Image and video share one bounded pool (GPU jobs), but keep
@@ -93,6 +82,13 @@ class ToolRunner(BashToolsMixin, FileToolsMixin, ImageToolsMixin, VideoToolsMixi
         self._video_tasks: dict[int, dict] = {}
         self._video_seq = 0
         self._video_pool = None  # separate 1-worker pool: videos must not starve images
+
+    def close(self) -> None:
+        """Stop every shell this session started, detached ones included."""
+        for sess in (self.session, *self.detached):
+            if sess is not None and sess.alive():
+                sess.kill()
+        self.session, self.detached = None, []
 
     # -- workspace checkpointing ----------------------------------------------
 
@@ -158,7 +154,7 @@ class ToolRunner(BashToolsMixin, FileToolsMixin, ImageToolsMixin, VideoToolsMixi
         d = pathlib.Path(self.workdir) / ".agent" / "sessions"
         # best-effort count across this workdir's kvcache dirs (main thread)
         n = (
-            sum(len(list(p.glob("*.safetensors"))) for p in d.glob("*/kvcache/main"))
+            sum(len(list(p.glob("*.safetensors"))) for p in d.glob("*/kvcache/*"))
             if d.exists()
             else 0
         )

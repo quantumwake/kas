@@ -6,6 +6,7 @@ import time
 import httpx
 from rich.text import Text
 
+from agent.config import served_info
 from scripts.select_model import CHAT_KINDS, downloaded_models
 
 from ..widgets import ModelSelect
@@ -109,10 +110,7 @@ class ModelCommand(Command):
                 ).json()
                 if resp.get("ok"):
                     app.model = resp["model"]
-                    # New model -> new decode speed; forget the old baseline so the
-                    # relative compaction trigger re-learns it.
-                    app.runner.tps_baseline = 0.0
-                    app.runner.tps_window.clear()
+                    app.runner.ctx.model_changed(served_info(app.base_url)[1])
                     el = int(time.monotonic() - t0)
                     note = f"[now serving {resp['model']} (dialect: {resp.get('dialect')}) · {el}s]"
                 else:

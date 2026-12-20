@@ -1,7 +1,7 @@
 """Back-compat facade for the agent package.
 
 The 1600-line monolith that used to live here was split into a hexagonal
-layout (see docs/architecture/REFACTOR-hexagonal.md):
+layout:
 
     agent/cli.py            composition root (main, serve_main)
     agent/config.py         config + server probes
@@ -33,8 +33,8 @@ from .config import (
     served_model,
 )
 from .core.ai_wellbeing import assess_wellbeing
-from .core.compaction import compact_messages, should_compact
-from .core.loop import agent_turn, run_subagent
+from .core.compaction import compact_messages
+from .core.loop import agent_turn, run_subagent, select_tools
 from .core.prompts import COMPACT_PROMPT, SUBAGENT_HINT, SYSTEM, TRUNCATION_NOTE
 from .core.self_skill import self_skill
 from .core.subagent import SubagentIO
@@ -42,7 +42,6 @@ from .core.toolspec import RAG_TOOLS, SUBAGENT_MAX_ROUNDS, SUBAGENT_TOOL, TOOLS,
 from .core.transcript import jsonable, turn_label
 
 # Legacy private aliases some callers/tests referenced.
-_should_compact = should_compact
 _turn_label = turn_label
 _jsonable = jsonable
 
@@ -51,10 +50,10 @@ __all__ = [
     "serve_main",
     "agent_turn",
     "run_subagent",
+    "select_tools",
     "self_skill",
     "assess_wellbeing",
     "compact_messages",
-    "should_compact",
     "ToolRunner",
     "SessionStore",
     "ConsoleIO",

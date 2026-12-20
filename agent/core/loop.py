@@ -13,6 +13,7 @@ import httpx
 from .. import config
 from ..config import _truncate
 from .compaction import classify_compaction, run_compaction
+from .context import ContextState
 from .prompts import ROUND_WRAPUP_NOTE, SUBAGENT_HINT, SYSTEM, TRUNCATION_NOTE
 from .subagent import SubagentIO
 from .toolspec import (
@@ -72,7 +73,7 @@ def run_subagent(
             sub_io,
             model=model,
             max_tokens=max_tokens,
-            compact_at=0,  # bounded by rounds instead
+            ctx=runner.ctx.for_subagent(),
             is_subagent=True,
             max_rounds=budget,
             thread=thread,
@@ -102,7 +103,7 @@ def run_subagent(
     return _truncate(final), False
 
 
-def _select_tools(runner, is_subagent: bool) -> list:
+def select_tools(runner, is_subagent: bool) -> list:
     """Assemble the turn's tool set: base TOOLS, plus the subagent tool (top-level
     only) and the opt-in rag / web / image sets. Stable per session so the KV
     cache key holds."""
@@ -116,6 +117,10 @@ def _select_tools(runner, is_subagent: bool) -> list:
     if getattr(runner, "art", False):
         tools += IMAGE_TOOLS
     return tools
+
+
+def system_prompt(is_subagent: bool) -> str:
+    return SYSTEM if is_subagent else f"{SYSTEM}\n\n{SUBAGENT_HINT}"
 
 
 def _stream_response(
@@ -134,7 +139,7 @@ def _stream_response(
     with client.with_options(max_retries=0).messages.stream(
         model=model,
         max_tokens=max_tokens,
-        system=SYSTEM if is_subagent else f"{SYSTEM}\n\n{SUBAGENT_HINT}",
+        system=system_prompt(is_subagent),
         tools=tools,
         thinking={"type": "adaptive"},
         messages=messages,
@@ -204,7 +209,7 @@ def agent_turn(
     io,
     model: str | None = None,
     max_tokens: int | None = None,
-    compact_at: int | None = None,
+    ctx: ContextState | None = None,
     store=None,
     is_subagent: bool = False,
     max_rounds: int | None = None,
@@ -225,22 +230,27 @@ def agent_turn(
         thread = getattr(store, "id", None) or "main"
     model = model or config.MODEL
     max_tokens = max_tokens or config.MAX_TOKENS
-    # The soft size cap lives on the runner (so /ctx can change it live); a
-    # subagent passes compact_at=0 to disable size-based compaction.
-    compact_at = runner.compact_at if compact_at is None else compact_at
+    # The main agent's state hangs off the runner (so /ctx can change it live); a
+    # subagent brings its own.
+    ctx = ctx or runner.ctx
     if model is None:
         raise ValueError("no model resolved — is the server running?")
-    tools = _select_tools(runner, is_subagent)
+    tools = select_tools(runner, is_subagent)
+    # A compaction must send exactly what a normal turn sends, or it misses the cache.
+    compact_kw = {
+        "store": store,
+        "thread": thread,
+        "max_tokens": max_tokens,
+        "tools": tools,
+        "system": system_prompt(is_subagent),
+        "persist_kv": runner.persist_kv,
+    }
     # Tell the server which session dir to persist/rehydrate this thread's KV
     # cache under (server only acts on it when KV persistence is enabled).
     headers = {"x-agent-thread": thread}
     if viz:  # /viz overlays on -> ask the server for per-token logprobs
         headers["x-agent-viz"] = viz
-    if (
-        store is not None
-        and getattr(store, "dir", None) is not None
-        and getattr(runner, "persist_kv", True)
-    ):
+    if store is not None and getattr(store, "dir", None) is not None and runner.persist_kv:
         headers["x-agent-session-dir"] = str(store.dir)
     truncations = 0
     rounds = 0
@@ -340,15 +350,8 @@ def agent_turn(
             messages.append({"role": "user", "content": content})
             continue
         # Sample decode-rate + context size for the compaction policy and /ctx.
-        runner.tps_window.append(io.last_decode_tps)
-        # Learn the model's fast/low-context baseline (peak smoothed rate) so the
-        # compaction trigger reacts to a RELATIVE slowdown, not an absolute tok/s.
-        if len(runner.tps_window) >= 2:
-            runner.tps_baseline = max(
-                runner.tps_baseline, sum(runner.tps_window) / len(runner.tps_window)
-            )
-        runner.last_input_tokens = response.usage.input_tokens
-        level, reason = classify_compaction(runner, response.usage.input_tokens, compact_at)
+        ctx.record_turn(response.usage.input_tokens, io.last_decode_tps)
+        level, reason = classify_compaction(ctx, response.usage.input_tokens, ctx.compact_at)
 
         if not results and not steers:
             # Turn boundary: the model stopped calling tools — the SAFE place to
@@ -360,13 +363,10 @@ def agent_turn(
                     messages,
                     io,
                     model,
-                    runner,
+                    ctx,
                     response.usage.input_tokens,
                     reason or "deferred to end of turn",
-                    store=store,
-                    thread=thread,
-                    max_tokens=max_tokens,
-                    tools=tools,
+                    **compact_kw,
                 )
             return
 
@@ -393,18 +393,15 @@ def agent_turn(
                 messages,
                 io,
                 model,
-                runner,
+                ctx,
                 response.usage.input_tokens,
                 reason,
-                store=store,
-                thread=thread,
-                max_tokens=max_tokens,
-                tools=tools,
+                **compact_kw,
             )
             compact_pending = False
         elif level == "soft":
             if not compact_pending:
                 io.notice(f"[compaction deferred to a safe point: {reason}]")
             compact_pending = True
-        elif runner.compact_cooldown > 0:
-            runner.compact_cooldown -= 1
+        elif ctx.compact_cooldown > 0:
+            ctx.compact_cooldown -= 1

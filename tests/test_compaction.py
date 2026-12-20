@@ -5,26 +5,24 @@ command. No model/server needed.
 Run:  uv run python tests/test_compaction.py
 """
 
+import pathlib
 import sys
-from collections import deque
+import tempfile
+import types
 
 sys.path.insert(0, ".")
 
 from agent import config
-from agent.core.compaction import classify_compaction, ctx_command
+from agent.adapters.storage.filesystem import SessionStore
+from agent.core.compaction import classify_compaction, compact_messages, ctx_command, run_compaction
+from agent.core.context import ContextState
 
 
-class FakeRunner:
-    def __init__(self, **kw):
-        self.context_limit = kw.get("context_limit", 100_000)
-        self.compact_cooldown = kw.get("compact_cooldown", 0)
-        self.compact_floor = kw.get("compact_floor", 0)
-        self.tps_window = deque(kw.get("tps_window", []), maxlen=4)
-        self.tps_baseline = kw.get("tps_baseline", 0.0)
-        self.tps_valve = kw.get("tps_valve", True)
-        self.hard_limit_frac = kw.get("hard_limit_frac", 0.85)
-        self.compact_at = kw.get("compact_at", config.COMPACT_AT)
-        self.last_input_tokens = kw.get("last_input_tokens", 0)
+def state(tps_window=(), **kw) -> ContextState:
+    kw.setdefault("context_limit", 100_000)
+    s = ContextState(**kw)
+    s.tps_window.extend(tps_window)
+    return s
 
 
 # ---------------------------------------------------------------------------
@@ -32,38 +30,38 @@ class FakeRunner:
 # ---------------------------------------------------------------------------
 
 # Hard overflow: past 0.85 * context_limit -> "hard", even with cooldown active.
-r = FakeRunner(context_limit=100_000, compact_cooldown=5)
+r = state(context_limit=100_000, compact_cooldown=5)
 level, _ = classify_compaction(r, 90_000, compact_at=200_000)
 assert level == "hard", level
 
 # Below the hard limit, cooldown suppresses soft triggers.
-r = FakeRunner(context_limit=100_000, compact_cooldown=3, tps_window=[1.0, 1.0])
+r = state(context_limit=100_000, compact_cooldown=3, tps_window=[1.0, 1.0])
 assert classify_compaction(r, 10_000, 5_000)[0] == "none"
 
 # Relative decode trigger: smoothed tps below frac * baseline (>=3 samples) -> soft.
-r = FakeRunner(context_limit=100_000, tps_baseline=20.0, tps_window=[5, 5, 5])
+r = state(context_limit=100_000, tps_baseline=20.0, tps_window=[5, 5, 5])
 assert classify_compaction(r, 10_000, compact_at=0)[0] == "soft"  # 5 < 0.55*20
 
 # The bug it fixes: an inherently-slow model AT its baseline must NOT trigger.
-r = FakeRunner(context_limit=100_000, tps_baseline=8.0, tps_window=[7.7, 7.7, 7.7])
+r = state(context_limit=100_000, tps_baseline=8.0, tps_window=[7.7, 7.7, 7.7])
 assert classify_compaction(r, 26_000, compact_at=0)[0] == "none"  # 7.7 > 0.55*8
 
 # No baseline learned yet -> the decode trigger is skipped entirely.
-r = FakeRunner(context_limit=100_000, tps_baseline=0.0, tps_window=[1, 1, 1])
+r = state(context_limit=100_000, tps_baseline=0.0, tps_window=[1, 1, 1])
 assert classify_compaction(r, 10_000, compact_at=0)[0] == "none"
 
 # ...and a real slowdown only compacts when the valve is on.
-r = FakeRunner(context_limit=100_000, tps_baseline=20.0, tps_window=[2, 2, 2], tps_valve=False)
+r = state(context_limit=100_000, tps_baseline=20.0, tps_window=[2, 2, 2], tps_valve=False)
 assert classify_compaction(r, 10_000, compact_at=0)[0] == "none"
 
 # Size cap: grown past compact_at over the floor -> soft.
-r = FakeRunner(context_limit=1_000_000, compact_floor=1_000, tps_window=[99, 99])
+r = state(context_limit=1_000_000, compact_floor=1_000, tps_window=[99, 99])
 assert classify_compaction(r, 60_000, compact_at=50_000)[0] == "soft"
 # ...and compact_at=0 disables the size trigger.
 assert classify_compaction(r, 60_000, compact_at=0)[0] == "none"
 
 # Plenty of room, fast decode -> nothing.
-r = FakeRunner(context_limit=100_000, tps_window=[99, 99])
+r = state(context_limit=100_000, tps_window=[99, 99])
 assert classify_compaction(r, 5_000, compact_at=50_000)[0] == "none"
 print("classify_compaction: OK")
 
@@ -73,7 +71,7 @@ print("classify_compaction: OK")
 # ---------------------------------------------------------------------------
 
 # /ctx max -> ride to the hard limit: size cap off + decode valve off.
-r = FakeRunner(context_limit=262_000, last_input_tokens=48_000)
+r = state(context_limit=262_000, last_input_tokens=48_000)
 out = ctx_command(r, "max")
 assert r.compact_at == 0 and r.tps_valve is False, (r.compact_at, r.tps_valve)
 assert "decode-valve off" in out, out
@@ -104,5 +102,61 @@ assert "usage:" in out and r.compact_at == before, out
 out = ctx_command(r, "")
 assert "window" in out and "using" in out and "hard limit" in out, out
 print("ctx_command: OK")
+
+
+# ---------------------------------------------------------------------------
+# compact_messages: never trade the transcript for an incomplete summary
+# ---------------------------------------------------------------------------
+
+
+class Client:
+    """Replies to each messages.stream() with the next (text, stop_reason)."""
+
+    def __init__(self, *replies) -> None:
+        self.replies, self.calls = list(replies), []
+        self.messages = self
+
+    def stream(self, **kw):
+        self.calls.append(kw)
+        text, stop = self.replies.pop(0)
+        msg = types.SimpleNamespace(
+            content=[types.SimpleNamespace(type="text", text=text)] if text else [],
+            stop_reason=stop,
+            usage=None,
+        )
+
+        class Stream:
+            __enter__ = lambda s: s  # noqa: E731
+            __exit__ = lambda s, *a: False  # noqa: E731
+            __iter__ = lambda s: iter(())  # noqa: E731
+            get_final_message = lambda s: msg  # noqa: E731
+
+        return Stream()
+
+
+io = types.SimpleNamespace(
+    notice=lambda t: None,
+    delta=lambda *a: None,
+    stream_started=lambda: None,
+    stream_finished=lambda u: None,
+)
+ORIGINAL = [{"role": "user", "content": "build it"}, {"role": "assistant", "content": "ok"}]
+
+for bad in (("", "end_turn"), ("half a summ", "max_tokens")):
+    msgs, client = list(ORIGINAL), Client(bad, bad)
+    ctx = state()
+    assert run_compaction(client, msgs, io, "m", ctx, 10, "size") is False
+    assert msgs == ORIGINAL, msgs  # kept, not replaced by nothing
+    assert [c["thinking"]["type"] for c in client.calls] == ["adaptive", "disabled"]
+    assert ctx.compact_cooldown == config.COMPACT_COOLDOWN  # no retry on every turn
+print("failed compaction keeps the transcript: OK")
+
+store = SessionStore(pathlib.Path(tempfile.mkdtemp()))
+msgs, client = list(ORIGINAL), Client(("", "max_tokens"), ("All done but tests.", "end_turn"))
+assert compact_messages(client, msgs, io, "m", store=store, persist_kv=False) is True
+assert len(msgs) == 1 and "All done but tests." in msgs[0]["content"]
+assert client.calls[0]["extra_headers"] == {"x-agent-thread": store.id}  # /kv off honoured
+assert list(store.dir.glob("compaction-01.json")), "original transcript archived"
+print("retry without thinking, archive, /kv off: OK")
 
 print("all compaction tests passed")
