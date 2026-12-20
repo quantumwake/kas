@@ -20,12 +20,15 @@ def admit_prompt(hooks: Hooks, io, text: str) -> str | None:
     return f"{text}\n\n[hook context]\n{v.context}" if v.context else text
 
 
-def run_tool(hooks: Hooks, io, name: str, args: dict, execute) -> tuple[str, bool]:
+def run_tool(
+    hooks: Hooks, io, name: str, args: dict, execute, call_id: str = ""
+) -> tuple[str, bool]:
     """Run one tool call between its PreToolUse and PostToolUse hooks.
 
     `execute(args, approved)` does the work; approved=True means a hook (or the
     user, when a hook asked) already cleared it, so it needn't prompt again."""
-    pre = hooks.run("PreToolUse", subject=name, tool_name=name, tool_input=args)
+    call = {"subject": name, "tool_name": name, "tool_use_id": call_id}
+    pre = hooks.run("PreToolUse", **call, tool_input=args)
     if pre.decision == "deny":
         return f"blocked by a hook: {pre.reason or 'no reason given'}", True
     if pre.tool_input is not None:
@@ -40,8 +43,7 @@ def run_tool(hooks: Hooks, io, name: str, args: dict, execute) -> tuple[str, boo
     output, is_error = execute(args, approved)
     post = hooks.run(
         "PostToolUse",
-        subject=name,
-        tool_name=name,
+        **call,
         tool_input=args,
         tool_response={"output": output, "is_error": is_error},
     )

@@ -86,7 +86,7 @@ class BashToolsMixin:
                 self.io.notice("yolo enabled for this session (/yolo to turn off)")
             elif answer not in ("y", "yes"):
                 return "user declined to run this command", True
-        self.session = BashSession(command, self.workdir)
+        self.session = BashSession(command, self.workdir, self.hooks.child_env())
         return self._session_report()
 
     def tool_bash_send_input(self, text: str) -> tuple[str, bool]:

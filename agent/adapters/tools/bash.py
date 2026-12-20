@@ -42,7 +42,7 @@ class BashSession:
     IDLE_TIMEOUT = 10.0  # no output for this long -> probably waiting for input
     WAIT_TIMEOUT = 120.0  # max time one read_until_idle() call blocks
 
-    def __init__(self, command: str, cwd: pathlib.Path) -> None:
+    def __init__(self, command: str, cwd: pathlib.Path, env: dict | None = None) -> None:
         import pty
 
         self.command = command
@@ -56,7 +56,7 @@ class BashSession:
             stdout=slave,
             stderr=slave,
             start_new_session=True,
-            env={**os.environ, "TERM": "dumb", "npm_config_yes": "true"},
+            env={**(os.environ if env is None else env), "TERM": "dumb", "npm_config_yes": "true"},
         )
         os.close(slave)
 

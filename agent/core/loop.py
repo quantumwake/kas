@@ -193,7 +193,7 @@ def _execute_tool_calls(
                 return "subagents cannot spawn subagents", True
             return run_subagent(client, runner, io, model, max_tokens, args, parent_thread=thread)
 
-        output, is_error = run_tool(runner.hooks, io, block.name, block.input, execute)
+        output, is_error = run_tool(runner.hooks, io, block.name, block.input, execute, block.id)
         io.tool_result(output, is_error)
         results.append(
             {

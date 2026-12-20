@@ -7,6 +7,9 @@ mostly carries over (tool names are kas's own: bash, write_file, apply_patch, â€
         {"matcher": "bash|write_file",
          "hooks": [{"type": "command", "command": "./check.sh", "timeout": 30}]}]}}
 
+~/.kas/settings.json may also set variables for hooks and the agent's shell; a value
+can refer to $KAS_SESSION_ID:  {"env": {"MY_SESSION": "$KAS_SESSION_ID"}}
+
 The command gets the event as JSON on stdin. Exit 0 = fine, and stdout may carry a
 JSON verdict; exit 2 = block, with stderr as the reason; anything else (a timeout
 too) is a broken hook: the user sees a warning and the action goes ahead.
@@ -24,7 +27,7 @@ from ..config import _truncate
 from ..ports.hooks import Verdict
 from . import trust
 
-EVENTS = ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop")
+EVENTS = ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SessionEnd")
 # Events whose plain stdout is meant for the model (elsewhere it's just logging).
 _STDOUT_IS_CONTEXT = ("SessionStart", "UserPromptSubmit")
 _RANK = {"": 0, "allow": 1, "ask": 2, "deny": 3}
@@ -69,6 +72,15 @@ def parse_settings(raw: bytes, source: pathlib.Path) -> tuple[list[Hook], list[s
     return hooks, problems
 
 
+def parse_env(raw: bytes) -> dict[str, str]:
+    """The "env" table ({} when absent or malformed; parse_settings reports bad JSON)."""
+    try:
+        table = json.loads(raw).get("env") or {}
+        return {str(k): str(v) for k, v in table.items()}
+    except (ValueError, AttributeError):
+        return {}
+
+
 class HookRunner:
     def __init__(self, workdir, io, session_id: str = "") -> None:
         self.workdir = pathlib.Path(workdir)
@@ -83,6 +95,7 @@ class HookRunner:
         self.hooks: list[Hook] = []
         self.problems: list[str] = []
         self.untrusted: tuple[pathlib.Path, bytes] | None = None  # awaiting approval
+        self.env: dict[str, str] = {}  # from the user's own file only
         self.pending: list[Hook] = []  # what those untrusted bytes would run
         mine, project = trust.user_settings(), trust.project_settings(self.workdir)
         for path in dict.fromkeys((mine, project)):  # the same file when workdir is ~
@@ -92,6 +105,8 @@ class HookRunner:
                 continue
             hooks, problems = parse_settings(raw, path)
             self.problems += problems
+            if path == mine:
+                self.env = parse_env(raw)
             if hooks and path != mine and not trust.is_trusted(path, raw):
                 self.untrusted, self.pending = (path, raw), hooks
             else:
@@ -125,13 +140,29 @@ class HookRunner:
             out += [row(h) for h in self.pending]
         return out + [f"  problem: {p}" for p in self.problems]
 
+    def child_env(self) -> dict[str, str]:
+        """The environment for hooks and for the agent's shell commands."""
+        base = {
+            **os.environ,
+            "KAS_SESSION_ID": self.session_id,
+            "KAS_PROJECT_DIR": str(self.workdir),
+        }
+        sid = self.session_id
+        return {**base, **{k: v.replace("$KAS_SESSION_ID", sid) for k, v in self.env.items()}}
+
+    def end_session(self) -> None:
+        """Tell the hooks the session is over (once, and only if it ever began)."""
+        if self._started:
+            self._started = False
+            self.run("SessionEnd", reason="exit")
+
     # -- running ---------------------------------------------------------------
 
     def run(self, event: str, *, subject: str = "", **payload) -> Verdict:
         merged = Verdict()
         if event == "UserPromptSubmit" and not self._started:
             self._started = True  # the first prompt is when a session really begins
-            merged.context = self.run("SessionStart").context
+            merged.context = self.run("SessionStart", source="startup").context
         for hook in self.hooks:
             if hook.event != event or not hook.matches(subject):
                 continue
@@ -161,7 +192,7 @@ class HookRunner:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=True,  # so a timeout can stop its children too
-            env={**os.environ, "KAS_PROJECT_DIR": str(self.workdir)},
+            env=self.child_env(),
         )
         try:
             data = json.dumps(event, ensure_ascii=False, default=str).encode()

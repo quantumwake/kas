@@ -115,6 +115,7 @@ it. Put them in `~/.kas/settings.json`, or in a project's `.kas/settings.json`:
 | `PreToolUse` | before a tool call | block, allow, ask you, change the arguments |
 | `PostToolUse` | after a tool call | send feedback to the model |
 | `Stop` | when the agent thinks it's done | send it back to work (3 times at most) |
+| `SessionEnd` | when you quit | only observe |
 
 The command gets the event as JSON on stdin. Exit 0 continues; exit 2 blocks, and
 stderr tells the model why. A hook that crashes or times out gives a warning and

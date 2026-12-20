@@ -510,6 +510,10 @@ def main() -> None:
         sys.exit(models_main(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "hooks":
         sys.exit(_hooks_main(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == "parley":  # opt-in; see adapters/parley.py
+        from .adapters.parley import main as parley_main
+
+        sys.exit(parley_main(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "skills":
         print("\n".join(SkillStore(pathlib.Path.cwd()).describe()))
         return
@@ -609,6 +613,7 @@ def main() -> None:
             agent_turn(client, messages, runner, io, store=store)
         finally:
             store.save_transcript(messages, config.MODEL)
+            runner.hooks.end_session()
         return
 
     if not args.plain and sys.stdin.isatty():  # interactive: TUI with steering
@@ -655,4 +660,7 @@ def main() -> None:
     runner.hooks.session_id = store.id
     for line in runner.hooks.warnings():
         io.notice(f"[{line}]")
-    _run_plain_repl(client, io, runner, store, messages, workdir, print_resume_hint)
+    try:
+        _run_plain_repl(client, io, runner, store, messages, workdir, print_resume_hint)
+    finally:
+        runner.close()

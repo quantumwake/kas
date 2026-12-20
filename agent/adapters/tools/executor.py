@@ -89,11 +89,12 @@ class ToolRunner(BashToolsMixin, FileToolsMixin, ImageToolsMixin, VideoToolsMixi
         self._video_pool = None  # separate 1-worker pool: videos must not starve images
 
     def close(self) -> None:
-        """Stop every shell this session started, detached ones included."""
+        """End the session: stop every shell it started, detached ones included."""
         for sess in (self.session, *self.detached):
             if sess is not None and sess.alive():
                 sess.kill()
         self.session, self.detached = None, []
+        self.hooks.end_session()
 
     # -- workspace checkpointing ----------------------------------------------
 
