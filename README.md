@@ -126,6 +126,14 @@ A project's hooks are **off until you approve them** (`/hooks`, then `/hooks tru
 or `kas hooks trust`), and any edit to the file needs a new approval. Hooks guard
 against mistakes; they aren't a sandbox. Example: [`examples/hooks`](examples/hooks).
 
+## Using another harness
+
+The server speaks the Anthropic Messages API, so other agents can use it too. For
+[opencode](https://opencode.ai), start `kas serve` and copy
+[`examples/opencode/opencode.json`](examples/opencode/opencode.json) into your project.
+Keep its `enabled_providers` line: without it, an opencode started outside that folder
+quietly uses its own hosted model, and your files leave your machine.
+
 ## What makes it tick
 
 - **KV continuation** — agent turns prefill only the new tokens, not the whole

@@ -111,6 +111,10 @@ class MuseDialect:
         calls = []
         for name, inner in _INVOKE.findall(body):
             name = _unescape_attr(name).strip()
+            # It sometimes writes `read` as `read.read`, in the template's
+            # namespace.function form, though the tool has no namespace.
+            if schemas and name not in schemas and name.rpartition(".")[2] in schemas:
+                name = name.rpartition(".")[2]
             types = (schemas or {}).get(name, {})
             args = {
                 (key := _unescape_attr(k)): _coerce(v, types.get(key))

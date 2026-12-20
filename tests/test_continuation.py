@@ -14,6 +14,7 @@ sys.path.insert(0, ".")
 
 import server.app as app_module
 from server.app import _echo_matches, _norm_blocks, _req_key, _try_continuation
+from server.core.continuation import default_thread
 from server.prompting import GemmaDialect, QwenDialect
 from server.schema import MessagesRequest
 
@@ -75,6 +76,12 @@ assert not _echo_matches(
 )
 # Block count divergence -> no match.
 assert not _echo_matches([{"type": "text", "text": "Let me check."}], blocks)
+# A client may drop the reasoning (opencode does), but not change it.
+thought = [{"type": "thinking", "thinking": "hmm"}, *blocks]
+assert _echo_matches(blocks, thought)
+assert _echo_matches(thought, thought)
+assert not _echo_matches([{"type": "thinking", "thinking": "other"}, *blocks], thought)
+assert not _echo_matches(blocks[:1], thought)
 print("_norm_blocks / _echo_matches: OK")
 
 
@@ -172,5 +179,22 @@ app_module._memos["main"]["key"] = "different-key"
 follow = req([{"role": "user", "content": "Weather in Paris?"}])
 assert _try_continuation(follow, _req_key(follow), "main") is None
 print("_try_continuation end-to-end: OK")
+
+# Clients that name no thread: a side job and a second window get their own cache,
+# the next turn of the same conversation keeps its own.
+turn1 = req([{"role": "user", "content": "hi"}])
+turn2 = req(
+    [
+        *[m.model_dump() for m in turn1.messages],
+        {"role": "assistant", "content": "yo"},
+        {"role": "user", "content": "more"},
+    ]
+)
+title = req([{"role": "user", "content": "hi"}], system="Write a title")
+assert default_thread(turn1, "a") == default_thread(turn2, "a")
+assert (
+    len({default_thread(turn1, "a"), default_thread(turn1, "b"), default_thread(title, "a")}) == 3
+)
+print("default threads: OK")
 
 print("all continuation tests passed")

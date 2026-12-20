@@ -14,6 +14,7 @@ and the per-thread memo store explicitly, so they carry no module state and
 are unit-testable without a model.
 """
 
+import hashlib
 import json
 from typing import Any
 
@@ -35,6 +36,16 @@ def req_key(req: MessagesRequest) -> str:
     )
 
 
+def default_thread(req: MessagesRequest, session: str) -> str:
+    """The cache thread for a client that doesn't name one (anything but kas).
+
+    Such clients mix side jobs (a title, a summary) into a conversation. Those have
+    their own system prompt and tools, so keying on both keeps them from evicting the
+    conversation's cache. `session` tells two open windows of the client apart.
+    """
+    return "auto-" + hashlib.sha256(f"{session}\n{req_key(req)}".encode()).hexdigest()[:16]
+
+
 def norm_blocks(content: Any) -> list[dict[str, Any]]:
     if isinstance(content, str):
         return [{"type": "text", "text": content}]
@@ -48,8 +59,14 @@ def echo_matches(echo_content: Any, blocks: list[dict[str, Any]]) -> bool:
     instead of re-rendering, which is only sound if the client sent back exactly
     the assistant turn we produced (same blocks, same order). This verifies that
     block-by-block before we trust the cache.
+
+    Many clients (opencode, anything that didn't ask for thinking) drop the
+    reasoning from what they send back. That changes nothing the model said or did,
+    and the cache simply still remembers it, so a turn without any is a match too.
     """
     echo = norm_blocks(echo_content)
+    if not any(e.get("type") == "thinking" for e in echo):
+        blocks = [b for b in blocks if b["type"] != "thinking"]
     if len(echo) != len(blocks):
         return False
     # Lengths match (checked above), so strict=False on zip is safe. Text and

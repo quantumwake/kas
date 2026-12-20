@@ -25,6 +25,9 @@ STREAM = (
 )
 
 
+d0 = MuseDialect()
+
+
 def run(stream: str, size: int) -> tuple[str, str, list]:
     p = StreamParser(MuseDialect(), schemas=SCHEMAS, thinking=True)
     events = []
@@ -48,6 +51,14 @@ for size in (1, 3, 7, 10_000):  # markers split at every possible place
     }
     assert calls[1]["input"] == {"secs": 3}
 print("parse thinking + text + parallel calls: OK")
+
+# `wait.wait` for a tool that has no namespace; a real dotted name is left alone
+dotted = STREAM.replace('name="wait"', 'name="wait.wait"')
+assert run(dotted, 5)[2][1]["name"] == "wait"
+call = '\n<atem:invoke name="{}">\n</atem:invoke>\n'
+assert d0.parse_tool_body(call.format("a.b"), {"a.b": {}, "b": {}})[0]["name"] == "a.b"
+assert d0.parse_tool_body(call.format("x.y"), {"b": {}})[0]["name"] == "x.y"
+print("namespaced tool names: OK")
 
 two = " to=commentary<|message|>Checking.<|eom|><|start|>assistant to=user<|message|>Done."
 assert run(two, 4)[1] == "Checking.\n\nDone."  # two messages, not "Checking.Done."

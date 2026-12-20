@@ -26,7 +26,13 @@ from .adapters.http.complete import complete
 from .adapters.http.sse import stream_safe
 from .config import KV_PERSIST, MODEL_ID
 from .core import kvpersist
-from .core.continuation import echo_matches, norm_blocks, req_key, try_continuation
+from .core.continuation import (
+    default_thread,
+    echo_matches,
+    norm_blocks,
+    req_key,
+    try_continuation,
+)
 from .core.pipeline import run
 from .core.ports import EngineLike
 from .registry import GpuBudgetError, ModelRegistry
@@ -296,7 +302,9 @@ def messages(req: MessagesRequest, request: Request):
         return err
     # Each conversation thread (main agent + each subagent) gets its own KV
     # cache slot + continuation memo, keyed by this header.
-    thread = request.headers.get("x-agent-thread", "main")
+    thread = request.headers.get("x-agent-thread") or default_thread(
+        req, request.headers.get("x-session-id", "")
+    )
     # Diagnostic: two concurrent agents MUST show different threads here. If both
     # log thread=main they're sharing a KV slot + continuation memo (e.g. an agent
     # process running pre-fix code) — restart the agents.
