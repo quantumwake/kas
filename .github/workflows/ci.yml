@@ -5,6 +5,11 @@ on:
     branches: [main, v3]
   pull_request:
 
+# The coverage comment on a PR needs write access; new repos give the token read only.
+permissions:
+  contents: read
+  pull-requests: write
+
 jobs:
   check:
     # CPU-only: the characterization suite runs without model weights or a GPU,
@@ -48,6 +53,7 @@ jobs:
       - name: Comment coverage on PR
         uses: marocchino/sticky-pull-request-comment@v2
         if: ${{ github.event_name == 'pull_request' && always() }}
+        continue-on-error: true  # a PR from a fork can't comment; that's no test failure
         with:
           recreate: true
           path: code-coverage-results.md
