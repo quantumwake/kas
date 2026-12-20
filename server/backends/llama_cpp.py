@@ -29,8 +29,10 @@ import time
 from collections.abc import Iterator
 from typing import Any
 
+from ..core import kvpersist
 from ..core.cache import longest_common_prefix
 from ..core.ports import GenChunk
+from ..core.stops import StopFilter
 
 log = logging.getLogger("kas.llama_cpp")
 
@@ -115,7 +117,7 @@ def _gguf_meta_int(path: str, key_suffix: str) -> int:
 
 
 def _kv_paths(persist_dir: str, thread: str) -> tuple[pathlib.Path, pathlib.Path]:
-    d = pathlib.Path(persist_dir) / "kvcache" / thread
+    d = kvpersist.thread_dir(persist_dir, thread)
     return d / "kv.bin", d / "meta.json"
 
 
@@ -135,6 +137,13 @@ def kv_restore_plan(persist_dir: str, thread: str, model_id: str) -> tuple[bool,
     return True, "ok"
 
 
+def _is_decode_failure(exc: Exception) -> bool:
+    """llama.cpp couldn't place tokens in the KV: a decode error, or (newer
+    wrappers) the up-front 'exceed context window' check."""
+    msg = str(exc)
+    return "llama_decode" in msg or "context window" in msg
+
+
 class LlamaCppEngine:
     def __init__(self, model_id: str) -> None:
         try:
@@ -152,7 +161,9 @@ class LlamaCppEngine:
         self._cancel = threading.Event()
         self._lock = threading.Lock()  # llama.cpp Llama is not reentrant (single-stream)
         self._Llama = Llama
-        self._cached_tokens: list[int] = []  # tokens currently held in the KV cache
+        # llama.cpp gives us ONE KV sequence, so it belongs to whichever thread ran
+        # last. Others see an empty snapshot and prefix-match from the real tokens.
+        self._kv_owner: str | None = None
         self._load(model_id)
 
     # --- loading -------------------------------------------------------------
@@ -318,13 +329,14 @@ class LlamaCppEngine:
                 n_ctx = max(floor, n_ctx // 2)
                 log.warning("context alloc failed (%s); backing off to n_ctx=%s", exc, n_ctx)
         self.model_id = model_id
-        self._cached_tokens = []  # a (re)load invalidates any prior KV
+        self._kv_owner = None  # a (re)load invalidates any prior KV
         meta = getattr(self._llm, "metadata", {}) or {}
         self._chat_template = meta.get("tokenizer.chat_template")
         self.context_length = int(getattr(self._llm, "n_ctx", lambda: n_ctx)())
         self.n_layers = n_gpu_layers if n_gpu_layers >= 0 else None
         self.dialect = detect_dialect(self._chat_template, self.model_id)
         self._stop_tokens = self._eog_tokens()
+        self.stop_token_ids = frozenset(self._stop_tokens)
         self._is_eog = self._resolve_eog_fn()  # llama.cpp's authoritative EOG flag
         # Turn-end markers matched as STRINGS in the (special-rendered) output —
         # the reliable backstop when a GGUF's eot token id is missing/wrong. The
@@ -443,6 +455,9 @@ class LlamaCppEngine:
                     add_generation_prompt=True,
                 )
                 kwargs = dict(getattr(self.dialect, "template_kwargs", {}))
+                kwargs["enable_thinking"] = enable_thinking
+                if hasattr(self.dialect, "render_kwargs"):
+                    kwargs.update(self.dialect.render_kwargs(enable_thinking))
                 if tools:
                     kwargs["tools"] = tools
                 return fmt(messages=messages, **kwargs).prompt
@@ -456,8 +471,12 @@ class LlamaCppEngine:
         return self._llm.tokenize(text.encode("utf-8"), add_bos=False, special=False)
 
     def cache_snapshot(self, cache_key: str = "main") -> list[int]:
-        """Tokens currently held in the KV cache (for prefix reuse + persistence)."""
-        return list(self._cached_tokens)
+        """Tokens the KV cache holds for this thread ([] if another thread's are in)."""
+        return self._held_tokens() if cache_key == self._kv_owner else []
+
+    def _held_tokens(self) -> list[int]:
+        """What llama.cpp actually evaluated — its record, not our bookkeeping."""
+        return [int(t) for t in self._llm.input_ids[: self._llm.n_tokens]]
 
     # --- generation ----------------------------------------------------------
 
@@ -507,62 +526,64 @@ class LlamaCppEngine:
             self._cancel.clear()
             t0 = time.time()
             gen_ids: list[int] = []
-            text = ""
             finish: str | None = "length"
             full = list(prompt_tokens)
-            # Reuse the KV prefix shared with the last request (append-only
-            # transcripts share a long head): reset only when nothing overlaps, so
-            # llama.cpp re-evals just the new suffix instead of the whole prompt.
-            cached = longest_common_prefix(self._cached_tokens, full)
+            cached = longest_common_prefix(self._held_tokens(), full)
+            self._kv_owner = cache_key
+            self.stats = {"active": True, "phase": "prefill", "total": len(full), "cached": cached}
 
-            def _drive(reset: bool):
+            def _drive() -> Iterator[GenChunk]:
                 """Drive llama.cpp, yielding text-delta GenChunks. Raises on a
                 llama.cpp decode error so the caller can retry from a clean KV."""
-                nonlocal text, finish
+                nonlocal finish
+                text = ""
+                stops = StopFilter((*stop_sequences, *self._text_stops))
+                # reset=True means "match the cached prefix, keep it, eval the rest".
+                # reset=False would append ALL of `full` after whatever is cached.
                 stream = self._llm.generate(
                     full,
                     temp=0.0 if temperature is None else float(temperature),
                     top_p=1.0 if top_p is None else float(top_p),
-                    reset=reset,
+                    reset=True,
                 )
                 for tok in stream:
                     if self._cancel.is_set():
-                        finish = "stop"
+                        finish = "cancelled"
                         return
                     if tok in self._stop_tokens or self._is_eog(tok):  # eos/eot/EOG flag
                         finish = "stop"
-                        return
+                        break
                     gen_ids.append(tok)
                     # special=True renders turn-end markers (<end_of_turn>, …) AS
                     # TEXT so we can stop on the STRING — the reliable signal when a
                     # GGUF's eot token id is wrong (Gemma here points eot at
-                    # <start_of_turn>). We trim the marker off the user output below.
+                    # <start_of_turn>). StopFilter keeps the marker out of the output.
                     whole = self._llm.detokenize(gen_ids, special=True).decode("utf-8", "replace")
+                    # A multi-byte character split across tokens decodes to U+FFFD
+                    # until its last byte lands; hold it rather than emit garbage.
+                    whole = whole.rstrip("\ufffd")
                     delta, text = whole[len(text) :], whole
                     tok_viz = self._token_viz(tok) if viz else None
-                    hit = next(
-                        (s for s in (*stop_sequences, *self._text_stops) if s and s in text), None
-                    )
-                    if hit:
-                        cut = text.index(hit)
-                        tail = text[len(text) - len(delta) : cut]
-                        if tail:
-                            yield GenChunk(text=tail, viz=tok_viz)
-                        finish = "stop"
-                        return
+                    out = stops.feed(delta)
                     elapsed = max(1e-3, time.time() - t0)
                     self.stats = {
                         "active": True,
-                        "phase": "generating",
+                        "phase": "generate",
                         "tps": round(len(gen_ids) / elapsed, 1),
-                        "processed": len(gen_ids),
+                        "generated": len(gen_ids),
                         "total": max_tokens,
+                        "elapsed": round(elapsed, 1),
                     }
-                    if delta:
-                        yield GenChunk(text=delta, viz=tok_viz)
+                    if out:
+                        yield GenChunk(text=out, viz=tok_viz)
+                    if stops.hit is not None:
+                        finish = "stop_sequence" if stops.hit in stop_sequences else "stop"
+                        return
                     if len(gen_ids) >= max_tokens:
                         finish = "length"
-                        return
+                        break
+                if tail := stops.flush():
+                    yield GenChunk(text=tail)
 
             # llama.cpp decode failures split two ways, by whether we'd streamed
             # anything yet:
@@ -570,65 +591,61 @@ class LlamaCppEngine:
             #     filled — almost always a long agentic 'thinking' pass. Don't 500
             #     the turn; end it cleanly with what we have (finish='length') so
             #     the user can just continue — the next turn re-prefills with room.
-            #   * ON PREFILL (before any token, typically 'returned -1'): KV
-            #     prefix-reuse desynced. Clear the KV and re-prefill cold — a slower
-            #     but reliable turn beats a broken one.
+            #   * ON PREFILL (before any token): clear the KV and re-prefill cold —
+            #     a slower but reliable turn beats a broken one.
+            # The outer finally matters as much: a client that disconnects closes
+            # this generator, and stats left "active" would make the registry treat
+            # the model as busy — never evictable, never unloadable.
             yielded = False
             try:
-                for chunk in _drive(reset=(cached == 0)):
-                    yielded = True
-                    yield chunk
-            except RuntimeError as exc:
-                if "llama_decode" not in str(exc):
-                    raise
-                if yielded:
-                    log.warning(
-                        "llama_decode failed mid-generation (KV full?); "
-                        "ending turn early — continue to resume (%s)",
-                        exc,
-                    )
-                    finish = "length"
-                else:
-                    log.warning(
-                        "llama_decode failed on prefill; clearing KV, retrying cold (%s)", exc
-                    )
-                    gen_ids.clear()
-                    text, finish, cached = "", "length", 0
-                    try:
-                        self._llm.reset()
-                    except Exception:
-                        pass
-                    # The cold retry can ALSO fail when the prompt itself exceeds
-                    # n_ctx (the conversation outgrew the window) — there's no KV
-                    # slot for even the prefill. End the turn gracefully rather than
-                    # 500-ing; the agent compacts and retries with a shorter prompt.
-                    try:
-                        for chunk in _drive(reset=True):
-                            yielded = True
-                            yield chunk
-                    except RuntimeError as exc2:
-                        if "llama_decode" not in str(exc2):
-                            raise
+                try:
+                    for chunk in _drive():
+                        yielded = True
+                        yield chunk
+                except (RuntimeError, ValueError) as exc:
+                    if not _is_decode_failure(exc):
+                        raise
+                    if yielded:
                         log.warning(
-                            "cold retry failed too (prompt > ctx of %s?); ending turn (%s)",
-                            self.context_length,
-                            exc2,
+                            "llama_decode failed mid-generation (KV full?); "
+                            "ending turn early — continue to resume (%s)",
+                            exc,
                         )
                         finish = "length"
-            self.stats = {"active": False}
-            # The cache now holds the prompt + every generated token except the
-            # last (never fed back) — mirrors the MLX backend's accounting.
-            self._cached_tokens = full + gen_ids[:-1] if gen_ids else full
-            if persist_dir and not self._cancel.is_set():
-                self._persist(cache_key, persist_dir)
-            gen_tps = round(len(gen_ids) / max(1e-3, time.time() - t0), 1)
+                    else:
+                        log.warning(
+                            "llama_decode failed on prefill; clearing KV, retrying cold (%s)", exc
+                        )
+                        gen_ids.clear()
+                        finish, cached = "length", 0
+                        self._llm.reset()
+                        # The cold retry can ALSO fail when the prompt itself exceeds
+                        # n_ctx (the conversation outgrew the window) — there's no KV
+                        # slot for even the prefill. End the turn gracefully rather
+                        # than 500-ing; the agent compacts and retries shorter.
+                        try:
+                            for chunk in _drive():
+                                yield chunk
+                        except (RuntimeError, ValueError) as exc2:
+                            if not _is_decode_failure(exc2):
+                                raise
+                            log.warning(
+                                "cold retry failed too (prompt > ctx of %s?); ending turn (%s)",
+                                self.context_length,
+                                exc2,
+                            )
+                            finish = "length"
+                if persist_dir and not self._cancel.is_set():
+                    self._persist(cache_key, persist_dir)
+            finally:
+                self.stats = {"active": False}
             yield GenChunk(
                 text="",
                 done=True,
-                prompt_tokens=len(prompt_tokens),
+                prompt_tokens=len(full),
                 cached_tokens=cached,
                 generation_tokens=len(gen_ids),
-                generation_tps=gen_tps,
+                generation_tps=round(len(gen_ids) / max(1e-3, time.time() - t0), 1),
                 finish_reason=finish,
             )
 
@@ -646,7 +663,7 @@ class LlamaCppEngine:
 
             kv, meta = _kv_paths(persist_dir, thread)
             kv.parent.mkdir(parents=True, exist_ok=True)
-            toks = self._cached_tokens
+            toks = self._held_tokens()
             arr = (llama_cpp.llama_token * len(toks))(*toks)
             ctx = self._llm._ctx.ctx
             llama_cpp.llama_state_seq_save_file(ctx, str(kv).encode(), 0, arr, len(toks))
@@ -658,9 +675,15 @@ class LlamaCppEngine:
         """Restore this thread's KV from disk IF it was saved with the same model
         (a KV cache is model-specific). Returns a status string; the HTTP layer
         only treats a 'rehydrated …' prefix as a cache hit."""
+        if self.cache_snapshot(thread):
+            return "warm"  # already in memory; the disk copy can only be older
         ok, reason = kv_restore_plan(persist_dir, thread, self.model_id)
         if not ok:
             return reason
+        with self._lock:
+            return self._restore(thread, persist_dir)
+
+    def _restore(self, thread: str, persist_dir: str) -> str:
         try:
             import ctypes
 
@@ -674,12 +697,16 @@ class LlamaCppEngine:
             llama_cpp.llama_state_seq_load_file(
                 ctx, str(kv).encode(), 0, out, n, ctypes.byref(n_out)
             )
-            self._cached_tokens = list(out[: n_out.value])
-            self._llm.n_tokens = n_out.value  # tell the wrapper the cache is warm
+            # Tell the wrapper the cache is warm: the count AND the tokens, since
+            # its prefix matching compares against input_ids.
+            self._llm.input_ids[: n_out.value] = out[: n_out.value]
+            self._llm.n_tokens = n_out.value
+            self._kv_owner = thread
             return f"rehydrated {n_out.value} KV tokens"
         except Exception:
             log.info("kv rehydrate failed; cold prefill", exc_info=True)
-            self._cached_tokens = []
+            self._llm.reset()
+            self._kv_owner = None
             return "rehydrate failed — cold prefill"
 
     # --- management ----------------------------------------------------------
@@ -691,6 +718,11 @@ class LlamaCppEngine:
             except Exception:
                 pass
             self._load(model_id)
+
+    def close(self) -> None:
+        """Free the model so the registry can really reclaim its memory."""
+        with self._lock:
+            self._llm.close()
 
     def request_cancel(self) -> bool:
         active = bool(self.stats.get("active"))

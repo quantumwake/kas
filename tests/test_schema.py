@@ -11,12 +11,13 @@ sys.path.insert(0, ".")
 
 from pydantic import ValidationError
 
+from server.config import DEFAULT_MAX_TOKENS
 from server.schema import MAX_OUTPUT_TOKENS, MessagesRequest
 
 _base = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
 
-# a default request validates, and keeps the historical default
-assert MessagesRequest(**_base).max_tokens == 1024
+# a default request validates, and gets the documented default
+assert MessagesRequest(**_base).max_tokens == DEFAULT_MAX_TOKENS
 
 # exactly at the cap is allowed
 assert MessagesRequest(**_base, max_tokens=MAX_OUTPUT_TOKENS).max_tokens == MAX_OUTPUT_TOKENS

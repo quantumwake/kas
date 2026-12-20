@@ -32,8 +32,9 @@ import time
 from collections.abc import Callable, Iterator
 from typing import Any
 
-from ..core.cache import longest_common_prefix
+from ..core.cache import cached_tokens, longest_common_prefix
 from ..core.ports import GenChunk
+from ..core.stops import StopFilter
 from ._gpu import GPU_LOCK as _GPU_LOCK
 from ._gpu import SERIALIZE as _SERIALIZE_GPU
 
@@ -150,11 +151,13 @@ class MlxEngine:
             locked = _SERIALIZE_GPU
             if locked:
                 _GPU_LOCK.acquire()
+            items = produce()
             try:
-                for item in produce():
+                for item in items:
                     if cancel.is_set():
                         break
                     out_q.put(("item", item))
+                items.close()  # run its cleanup HERE, while we still hold the GPU
                 out_q.put(("done", None))
             except BaseException as exc:  # propagate to the consumer
                 out_q.put(("error", exc))
@@ -185,6 +188,7 @@ class MlxEngine:
         except Exception:
             self.n_layers = None
         self.dialect = detect_dialect(getattr(self.tokenizer, "chat_template", None), self.model_id)
+        self.stop_token_ids = frozenset(getattr(self.tokenizer, "eos_token_ids", None) or ())
         self._slots = {}
         self._slot_order = []
         log.info("model loaded in %.1fs (dialect: %s)", time.time() - t0, self.dialect.name)
@@ -212,7 +216,23 @@ class MlxEngine:
                 return val
         return None
 
+    @staticmethod
+    def _cache_offset(cache) -> int | None:
+        """Positions the KV cache holds. Hybrid models mix in layers with no
+        position count (linear attention), so take the first layer that has one."""
+        for layer in cache:
+            offset = getattr(layer, "offset", None)
+            if isinstance(offset, int):
+                return offset
+        return None
+
+    @staticmethod
+    def _reset_slot(slot: dict[str, Any]) -> None:
+        """Forget a slot's cache, so the next turn prefills cleanly."""
+        slot.update(cache=None, tokens=[], saved_offset=0, quantized=False)
+
     def _slot(self, key: str) -> dict[str, Any]:
+        """Worker-thread only: the named thread's slot, creating/evicting LRU."""
         slot = self._slots.get(key)
         if slot is None:
             if len(self._slot_order) >= MAX_CACHE_SLOTS:
@@ -295,13 +315,14 @@ class MlxEngine:
         tools: list[dict[str, Any]] | None = None,
         enable_thinking: bool = False,
     ) -> list[int]:
+        render = getattr(self.dialect, "render_kwargs", lambda _thinking: {})(enable_thinking)
         return self.tokenizer.apply_chat_template(
             chat_messages,
             tools=tools,
             tokenize=True,
             add_generation_prompt=True,
             enable_thinking=enable_thinking,
-            **getattr(self.dialect, "template_kwargs", {}),
+            **{**getattr(self.dialect, "template_kwargs", {}), **render},
         )
 
     def ping_status(self) -> dict[str, Any]:
@@ -362,9 +383,7 @@ class MlxEngine:
         persist_dir: str | None = None,
         viz: bool = False,
     ) -> Iterator[GenChunk]:
-        slot = self._slot(cache_key)
-
-        def reuse_cache(full: list[int]) -> int:
+        def reuse_cache(slot: dict[str, Any], full: list[int]) -> int:
             """Trim/reset this thread's KV cache to the longest shared prefix.
 
             Agent transcripts are append-only, so consecutive requests on the
@@ -418,12 +437,13 @@ class MlxEngine:
                 top_p=top_p if top_p is not None else 0.95,
             )
             full = list(prompt_tokens)
-            cached = reuse_cache(full)
-            emitted = ""
+            slot = self._slot(cache_key)
+            cached = reuse_cache(slot, full)
+            stops = StopFilter(stop_sequences)
             last = None
             gen_ids: list[int] = []
             finish = "stop"
-            cancelled = False
+            usable = False  # is the cache still a faithful record of what was fed?
             t_start = time.time()
 
             def on_prefill(processed: int, total: int) -> None:
@@ -482,36 +502,39 @@ class MlxEngine:
                     }
                     last = resp
                     gen_ids.append(resp.token)
-                    text = resp.text
-                    emitted += text
+                    text = stops.feed(resp.text)
                     tok_viz = self._token_viz(resp) if viz else None
+                    if text or tok_viz:
+                        yield GenChunk(text=text, viz=tok_viz)
                     # Manual stop-sequence handling (mlx_lm only stops on EOS).
-                    hit = next((s for s in stop_sequences if s in emitted), None)
-                    if hit is not None:
-                        cut = emitted.index(hit)
-                        overshoot = len(emitted) - cut
-                        yield GenChunk(text=text[: max(0, len(text) - overshoot)], viz=tok_viz)
+                    if stops.hit is not None:
                         finish = "stop_sequence"
                         break
-                    yield GenChunk(text=text, viz=tok_viz)
                 else:
+                    if tail := stops.flush():
+                        yield GenChunk(text=tail)
                     finish = (last.finish_reason if last else None) or "stop"
+                usable = True
+            except GeneratorExit:
+                usable = True  # consumer left between tokens: nothing half-written
+                raise
             except _Cancelled:
-                cancelled = True
                 finish = "cancelled"
             finally:
-                if cancelled:
-                    # Interrupted (often mid-prefill): the cache is partial and
-                    # unusable — discard it so the next turn re-prefills cleanly.
-                    slot["cache"] = None
-                    slot["tokens"] = []
-                    slot["saved_offset"] = 0
+                # Ask the cache how far it got instead of assuming. Anything that
+                # stopped mid-forward (a cancelled prefill, a Metal error) leaves
+                # layers out of step with each other, so that cache is dropped.
+                held = (
+                    cached_tokens(full + gen_ids, self._cache_offset(slot["cache"]))
+                    if usable
+                    else None
+                )
+                if held is None:
+                    self._reset_slot(slot)
                 else:
-                    # The cache now holds the full prompt plus every generated
-                    # token except the last (it was never fed back through).
-                    slot["tokens"] = full + gen_ids[:-1]
+                    slot["tokens"] = held
                 self.stats = {"active": False}
-            if persist_dir and not cancelled:
+            if persist_dir and slot["cache"] is not None:
                 # Append this turn's KV delta to disk (worker thread → mlx-safe).
                 self._persist_kv_delta(cache_key, slot, persist_dir)
             yield GenChunk(
@@ -548,9 +571,7 @@ class MlxEngine:
             d = kvpersist.thread_dir(persist_dir, thread)
             start = slot.get("saved_offset", 0)
             if slot.pop("persist_reset", False):
-                import shutil
-
-                shutil.rmtree(d, ignore_errors=True)  # stale deltas after a reset
+                kvpersist.clear(d)  # stale deltas after a reset
                 start = 0
             end = int(cache[0].offset)
             d.mkdir(parents=True, exist_ok=True)
@@ -568,6 +589,7 @@ class MlxEngine:
                 )
                 slot["saved_offset"] = end
             kvpersist.write_json(kvpersist.tokens_path(d), slot["tokens"])
+            kvpersist.write_json(kvpersist.model_path(d), {"model": self.model_id})
         except Exception as exc:  # never let persistence break generation
             log.info("kv persist skipped (%s): %s", thread, exc)
 
@@ -590,6 +612,11 @@ class MlxEngine:
                 if not files or not tokens:
                     yield "cold"
                     return
+                # A KV cache only means something to the model that wrote it.
+                saved = (kvpersist.read_json(kvpersist.model_path(d)) or {}).get("model")
+                if saved != self.model_id:
+                    yield f"cold (saved by {saved or 'an older kas'})"
+                    return
                 cache = self._make_prompt_cache(self.model)
                 if not all(isinstance(c, self._KVCache) for c in cache):
                     yield "cold (non-plain cache)"
@@ -606,6 +633,9 @@ class MlxEngine:
                         self._mx.concatenate(ks[i], axis=2),
                         self._mx.concatenate(vs[i], axis=2),
                     )
+                if int(cache[0].offset) != len(tokens):
+                    yield "cold (token record and KV disagree)"
+                    return
                 slot["cache"] = cache
                 slot["tokens"] = list(tokens)
                 slot["saved_offset"] = int(cache[0].offset)
@@ -615,9 +645,7 @@ class MlxEngine:
                 yield f"rehydrated {cache[0].offset}"
             except Exception as exc:
                 log.info("kv rehydrate failed (cold) for %r: %s", thread, exc)
-                slot["cache"] = None
-                slot["tokens"] = []
-                slot["saved_offset"] = 0
+                self._reset_slot(slot)
                 yield "cold"
 
         return (list(self._submit(produce)) or ["cold"])[-1]

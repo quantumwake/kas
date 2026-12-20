@@ -3,10 +3,10 @@
 Selected by make_engine when the model is a VLM (model_kind == "vision") and
 mlx-vlm is installed. VLMs don't fit the token-id warm-resume pipeline: the
 processor fuses image patch embeddings with text, and mlx-vlm does its own
-tokenization. So this engine carries the (prompt_text, images) of the current
-turn as instance state — tokenize() stashes them and returns ids only for the
-usage count; generate() runs mlx-vlm over the stash, ignoring prompt_tokens'
-content. supports_continuation is False (set on the dialect), so the core never
+tokenization. So tokenize() returns a VlmPrompt: a token list (for the usage
+count) that also carries the rendered prompt and image paths to generate(). The
+request owns that state, not the engine, so concurrent requests can't swap each
+other's images. supports_continuation is False (set on the dialect), so the core never
 asks it for a continuation tail.
 
 mlx-vlm is an optional dep; this module is imported only after make_engine has
@@ -26,18 +26,32 @@ from collections.abc import Iterator
 from typing import Any
 
 from ..core.ports import GenChunk
+from ..core.stops import StopFilter
 
 log = logging.getLogger("kas")
 
 
-def _resolve_images(chat_messages: list[dict[str, Any]]) -> list[str]:
-    """Pull image sources out of the chat content and return local file paths.
+class VlmPrompt(list):
+    """Token ids plus what mlx-vlm really consumes: the prompt text and images."""
+
+    def __init__(self, ids: list[int], prompt: Any, images: list[str], temps: list[str]) -> None:
+        super().__init__(ids)
+        self.prompt, self.images, self.temps = prompt, images, temps
+
+    def discard_temps(self) -> None:
+        for t in self.temps:
+            pathlib.Path(t).unlink(missing_ok=True)
+
+
+def _resolve_images(chat_messages: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+    """Pull image sources out of the chat content: (all paths, the temp ones).
 
     Accepts our two source shapes: {"type":"path","path":...} (TUI, no base64
     bloat) and {"type":"base64","media_type":...,"data":...} (wire). Base64
     images are written to temp files because mlx-vlm loads images by path/PIL.
     """
     paths: list[str] = []
+    temps: list[str] = []
     for msg in chat_messages:
         content = msg.get("content")
         if not isinstance(content, list):
@@ -50,10 +64,11 @@ def _resolve_images(chat_messages: list[dict[str, Any]]) -> list[str]:
                 paths.append(str(src["path"]))
             elif src.get("type") == "base64" and src.get("data"):
                 ext = (src.get("media_type") or "image/png").split("/")[-1]
-                tmp = pathlib.Path(tempfile.mktemp(suffix=f".{ext}"))
-                tmp.write_bytes(base64.b64decode(src["data"]))
-                paths.append(str(tmp))
-    return paths
+                with tempfile.NamedTemporaryFile(suffix=f".{ext}", delete=False) as tmp:
+                    tmp.write(base64.b64decode(src["data"]))
+                paths.append(tmp.name)
+                temps.append(tmp.name)
+    return paths, temps
 
 
 def _prompt_text(content: Any) -> str:
@@ -85,7 +100,6 @@ class MlxVlmEngine:
         self.dialect.supports_continuation = False
         self.context_length = getattr(self.config, "max_position_embeddings", None)
         self.stats: dict[str, Any] = {"active": False}
-        self._pending: tuple[str, list[str]] = ("", [])
         self._cancel = False
         self.ping_count = 0
         self.last_ping_ts = 0.0
@@ -99,12 +113,12 @@ class MlxVlmEngine:
     ) -> list[int]:
         from mlx_vlm.prompt_utils import apply_chat_template
 
-        images = _resolve_images(chat_messages)
+        images, temps = _resolve_images(chat_messages)
         prompt = apply_chat_template(
             self.processor, self.config, chat_messages, num_images=len(images)
         )
-        self._pending = (prompt, images)
-        return self.encode(prompt if isinstance(prompt, str) else _prompt_text(chat_messages[-1]))
+        text = prompt if isinstance(prompt, str) else _prompt_text(chat_messages[-1])
+        return VlmPrompt(self.encode(text), prompt, images, temps)
 
     def encode(self, text: str) -> list[int]:
         try:
@@ -130,9 +144,9 @@ class MlxVlmEngine:
 
         from ._gpu import gpu_guard
 
-        prompt, images = self._pending
-        self._cancel = False
-        self.stats = {"active": True, "phase": "generate", "generated": 0}
+        assert isinstance(prompt_tokens, VlmPrompt), "VLM prompts come from tokenize()"
+        prompt, images = prompt_tokens.prompt, prompt_tokens.images
+        stops = StopFilter(stop_sequences)
         produced = 0
         t0 = time.time()
         kwargs: dict[str, Any] = {"max_tokens": max_tokens}
@@ -146,15 +160,25 @@ class MlxVlmEngine:
             # otherwise overlap command buffers on the one Metal device and trip
             # the GPU watchdog -> whole-server abort. Held for the whole generation.
             with gpu_guard():
+                # Only now is this request the running one: set state after the wait
+                # so it can't clear a cancel meant for the request ahead of it.
+                self._cancel = False
+                self.stats = {"active": True, "phase": "generate", "generated": 0}
                 for chunk in stream_generate(self.model, self.processor, prompt, images, **kwargs):
                     if self._cancel:
                         break
                     text = getattr(chunk, "text", str(chunk))
                     produced += 1
                     self.stats["generated"] = produced
-                    yield GenChunk(text=text)
+                    if out := stops.feed(text):
+                        yield GenChunk(text=out)
+                    if stops.hit is not None:
+                        break
+                if tail := stops.flush():
+                    yield GenChunk(text=tail)
         finally:
             self.stats = {"active": False}
+            prompt_tokens.discard_temps()
         elapsed = time.time() - t0
         yield GenChunk(
             text="",
@@ -163,7 +187,9 @@ class MlxVlmEngine:
             cached_tokens=0,
             generation_tokens=produced,
             generation_tps=produced / elapsed if elapsed else 0.0,
-            finish_reason="length" if produced >= max_tokens else "stop",
+            finish_reason=(
+                "stop_sequence" if stops.hit else "length" if produced >= max_tokens else "stop"
+            ),
         )
 
     def swap(self, model_id: str) -> None:

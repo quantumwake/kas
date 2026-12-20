@@ -18,15 +18,43 @@ stream + continuation state so the first resumed turn can actually hit the cache
 (it's MLX/GPU-bound); everything here is pure and unit-testable.
 """
 
+import hashlib
 import json
 import pathlib
 import re
 
 _SEQ_RE = re.compile(r"^(\d+)\.safetensors$")
+_SAFE_THREAD = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def valid_session_dir(session_dir: str | None) -> str | None:
+    """`session_dir` if it is shaped like an agent session dir, else None.
+
+    It arrives in an HTTP header and we write and delete under it, so it has to
+    look like the one thing the agent ever sends: <workdir>/.agent/sessions/<id>.
+    """
+    if not session_dir:
+        return None
+    p = pathlib.Path(session_dir)
+    if not p.is_absolute() or ".." in p.parts:
+        return None
+    ok = p.parent.name == "sessions" and p.parent.parent.name == ".agent"
+    return str(p) if ok else None
 
 
 def thread_dir(session_dir, thread: str) -> pathlib.Path:
+    """The thread's directory, always a direct child of <session>/kvcache. The
+    thread id is also client-supplied: anything that isn't a plain name is hashed
+    so a separator or '..' can't walk out."""
+    if not _SAFE_THREAD.match(thread):
+        thread = "t-" + hashlib.sha256(thread.encode("utf-8", "replace")).hexdigest()[:32]
     return pathlib.Path(session_dir) / "kvcache" / thread
+
+
+def clear(dir_: pathlib.Path) -> None:
+    """Drop a thread's persisted state: only files this module names, never a tree."""
+    for p in (*delta_files(dir_), tokens_path(dir_), memo_path(dir_), model_path(dir_)):
+        p.unlink(missing_ok=True)
 
 
 def delta_files(dir_: pathlib.Path) -> list[pathlib.Path]:
@@ -72,3 +100,7 @@ def tokens_path(dir_: pathlib.Path) -> pathlib.Path:
 
 def memo_path(dir_: pathlib.Path) -> pathlib.Path:
     return dir_ / "memo.json"
+
+
+def model_path(dir_: pathlib.Path) -> pathlib.Path:
+    return dir_ / "model.json"

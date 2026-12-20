@@ -29,7 +29,7 @@ from .core import kvpersist
 from .core.continuation import echo_matches, norm_blocks, req_key, try_continuation
 from .core.pipeline import run
 from .core.ports import EngineLike
-from .registry import ModelRegistry
+from .registry import GpuBudgetError, ModelRegistry
 from .schema import MessagesRequest
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
@@ -63,6 +63,8 @@ def _resolve(model_id: str | None) -> EngineLike | None:
         return REGISTRY.get(default)
     try:
         return REGISTRY.get(model_id)
+    except GpuBudgetError:
+        raise  # a real answer ("no room"), not a typo: don't substitute another model
     except Exception as exc:
         log.warning(
             "requested model %r not loadable (%s) — serving default %s",
@@ -103,6 +105,8 @@ def error_response(status: int, err_type: str, message: str) -> JSONResponse:
         content={"type": "error", "error": {"type": err_type, "message": message}},
     )
 
+
+LOCAL_HOSTS = ("127.0.0.1", "::1", "testclient")  # testclient: Starlette's in-process client
 
 # Cap request body size — a localhost guard against a single client exhausting
 # memory with a multi-GB messages array. Checks Content-Length (which the
@@ -277,6 +281,15 @@ def _validate(req: MessagesRequest) -> JSONResponse | None:
     return None
 
 
+def _persist_dir(request: Request) -> str | None:
+    """Where to persist this thread's KV, or None. The header names a path on
+    THIS machine, so it's only honoured from a client on this machine."""
+    host = request.client.host if request.client else ""
+    if not KV_PERSIST or host not in LOCAL_HOSTS:
+        return None
+    return kvpersist.valid_session_dir(request.headers.get("x-agent-session-dir"))
+
+
 @app.post("/v1/messages")
 def messages(req: MessagesRequest, request: Request):
     if (err := _validate(req)) is not None:
@@ -299,7 +312,9 @@ def messages(req: MessagesRequest, request: Request):
         return error_response(500, "api_error", f"load failed: {type(exc).__name__}: {exc}")
     if eng is None:
         return error_response(500, "api_error", "engine not ready")
-    memos = _memos_for(req.model)
+    # Key by the engine that will really run, not the requested name: a placeholder
+    # id falls back to the default model, and its memo describes THAT model's cache.
+    memos = _memos_for(eng.model_id)
     # /viz: when the client asks (any overlay on), the engine emits per-token
     # logprobs. Only then — the top-k+entropy compute isn't free.
     viz = request.headers.get("x-agent-viz", "").strip().lower() not in ("", "0", "false", "off")
@@ -308,7 +323,7 @@ def messages(req: MessagesRequest, request: Request):
     # dir, rehydrate this thread's KV cache + continuation memo from disk before
     # the first turn (no-op once warm). Best-effort; backends without rehydrate
     # (e.g. the VLM engine) simply cold-prefill.
-    persist_dir = request.headers.get("x-agent-session-dir") if KV_PERSIST else None
+    persist_dir = _persist_dir(request)
     if persist_dir and hasattr(eng, "rehydrate"):
         try:
             status = eng.rehydrate(thread, persist_dir)

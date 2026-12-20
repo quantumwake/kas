@@ -45,10 +45,13 @@ class StreamParser:
         self.schemas = schemas
         self.buffer = ""
         # text | think_header (gemma channel-name line) | think | tool_call
+        #   | header (muse: an addressed message; its recipient picks the next state)
         self.state = self.dialect.initial_state(thinking)
         self.tool_calls: list[dict[str, Any]] = []
         self._text_markers = tuple(self.dialect.text_markers)
         self._skip_newlines = False  # swallow newlines after a think close
+        self._new_message = False  # the next text starts a separate visible message
+        self._spoke = False  # has any text been emitted since the last other block?
 
     def _tool_event(self, body: str) -> list[Event]:
         try:
@@ -56,10 +59,30 @@ class StreamParser:
         except (ValueError, IndexError):
             # Malformed call: surface it as visible text rather than dropping it.
             return [("text", self.dialect.wrap_failed_call(body))]
-        self.tool_calls.append(call)
-        return [("tool_use", call)]
+        calls = call if isinstance(call, list) else [call]  # one body, several calls
+        self.tool_calls.extend(calls)
+        return [("tool_use", c) for c in calls]
 
     def feed(self, chunk: str) -> list[Event]:
+        return self._separate(self._feed(chunk))
+
+    def _separate(self, events: list[Event]) -> list[Event]:
+        """Put a paragraph break between two consecutive text MESSAGES, which the
+        wire format would otherwise merge into one run-on block."""
+        out: list[Event] = []
+        for kind, payload in events:
+            if kind == "message":
+                self._new_message = True
+                continue
+            if kind == "text" and self._new_message:
+                if self._spoke:
+                    out.append(("text", "\n\n"))
+                self._new_message = False
+            self._spoke = kind == "text"
+            out.append((kind, payload))
+        return out
+
+    def _feed(self, chunk: str) -> list[Event]:
         self.buffer += chunk
         out: list[Event] = []
         while True:
@@ -86,6 +109,17 @@ class StreamParser:
                     out.append(("text", buf[:safe]))
                 self.buffer = buf[safe:]
                 return out
+            if self.state == "header":
+                idx = buf.find(self.dialect.header_close)
+                if idx == -1:
+                    return out  # wait for the whole header
+                self.state = self.dialect.header_state(buf[:idx])
+                self.buffer = buf[idx + len(self.dialect.header_close) :]
+                if self.state == "text":
+                    out.append(("message", None))
+                elif self.state == "tool_text":
+                    self.state = "text"  # the call's own marker follows
+                continue
             if self.state == "think_header":
                 nl = buf.find("\n")
                 if nl == -1:
@@ -123,7 +157,7 @@ class StreamParser:
     def flush(self) -> list[Event]:
         buf, self.buffer = self.buffer, ""
         state, self.state = self.state, "text"
-        if not buf.strip():
+        if not buf.strip() or state == "header":  # a cut-off header is never content
             return []
         if state == "think":
             return [("thinking", buf)]

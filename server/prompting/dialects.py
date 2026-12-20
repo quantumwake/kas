@@ -164,6 +164,7 @@ def _coerce(value: str, schema_type: str | None) -> Any:
 def dialect_registry() -> dict:
     """name -> dialect class. Includes aliases (vLLM's parser names) so an
     override file can pin by any common spelling."""
+    from .muse_dialect import MuseDialect
     from .standard_dialects import (
         DeepSeekDialect,
         HarmonyDialect,
@@ -191,6 +192,8 @@ def dialect_registry() -> dict:
         "kimi": KimiDialect,
         "kimi-k2": KimiDialect,
         "kimi_k2": KimiDialect,
+        "muse": MuseDialect,
+        "glimmer": MuseDialect,
     }
 
 
@@ -234,6 +237,8 @@ def detect_dialect(chat_template: str | None, model_id: str | None = None):
             return cls()
 
     # 2) Template markers (most reliable).
+    if "<atem:function_calls>" in t:
+        return registry["muse"]()
     if "[TOOL_CALLS]" in t:
         return registry["mistral"]()
     if "tool▁calls▁begin" in t or "tool▁call▁begin" in t:
@@ -252,6 +257,8 @@ def detect_dialect(chat_template: str | None, model_id: str | None = None):
         return registry["hermes"]()  # ChatML JSON (qwen3-next, qwen2.5, hermes)
 
     # 3) Model-id fallback (empty/unreadable template — common for GGUF).
+    if "glimmer" in mid or "muse-spark" in mid:
+        return registry["muse"]()
     if "gemma" in mid:
         return registry["gemma"]()
     if "gpt-oss" in mid or "gpt_oss" in mid:

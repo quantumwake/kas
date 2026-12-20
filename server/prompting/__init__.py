@@ -8,6 +8,7 @@ working unchanged.
 
 from .dialects import GemmaDialect, QwenDialect, _coerce, detect_dialect
 from .gemma_args import _parse_value, parse_tool_call_body, render_tool_response
+from .muse_dialect import MuseDialect
 from .parser import StreamParser, _safe_len
 from .recover import recover_tool_call
 from .standard_dialects import (
@@ -45,6 +46,7 @@ __all__ = [
     "DeepSeekDialect",
     "KimiDialect",
     "HarmonyDialect",
+    "MuseDialect",
     "detect_dialect",
     "parse_tool_call_body",
     "render_tool_response",

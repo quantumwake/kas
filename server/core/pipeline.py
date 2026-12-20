@@ -18,7 +18,6 @@ import time
 from collections.abc import Iterator
 from typing import Any
 
-from ..config import DEFAULT_MAX_TOKENS
 from ..prompting import StreamParser, to_chat_messages, tools_payload
 from ..schema import MessagesRequest
 from .continuation import req_key, try_continuation
@@ -140,7 +139,7 @@ def run(
 
     for chunk in engine.generate(
         prompt_tokens,
-        max_tokens=req.max_tokens or DEFAULT_MAX_TOKENS,
+        max_tokens=req.max_tokens,
         temperature=req.temperature,
         top_p=req.top_p,
         stop_sequences=req.stop_sequences,

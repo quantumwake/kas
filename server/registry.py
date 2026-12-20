@@ -23,6 +23,10 @@ from .core.ports import EngineLike
 log = logging.getLogger("kas.registry")
 
 
+class GpuBudgetError(RuntimeError):
+    """A load was refused because the model doesn't fit the GPU budget (-> 503)."""
+
+
 class ModelRegistry:
     def __init__(
         self,
@@ -162,7 +166,7 @@ class ModelRegistry:
         evicting every idle model — instead of piling on and tripping the GPU."""
         inc_gb = self._estimate_gb(incoming) if self._budget_gb else 0.0
         if self._budget_gb and inc_gb > self._budget_gb:
-            raise RuntimeError(
+            raise GpuBudgetError(
                 f"model {incoming} (~{inc_gb:.0f}GB) exceeds "
                 f"KAS_GPU_BUDGET_GB={self._budget_gb:.0f}GB"
             )
@@ -182,7 +186,7 @@ class ModelRegistry:
                 evicted.add(m)
             # still over budget after evicting all idle -> the rest are busy: refuse.
             if self._budget_gb and resident_after() + inc_gb > self._budget_gb:
-                raise RuntimeError(
+                raise GpuBudgetError(
                     f"GPU budget {self._budget_gb:.0f}GB full and the remaining models "
                     f"are busy; cannot load {incoming} (~{inc_gb:.0f}GB) right now"
                 )
@@ -197,13 +201,6 @@ class ModelRegistry:
             except Exception:
                 log.info("close of evicted model %s failed", vid, exc_info=True)
             log.info("evicted model %s (LRU)", vid)
-
-    def _idle_lru_locked(self) -> str | None:
-        """Oldest model that isn't mid-generation, or None if all are busy."""
-        for mid, eng in self._engines.items():  # OrderedDict: oldest first
-            if not _active(eng):
-                return mid
-        return None
 
 
 def _active(eng: EngineLike) -> bool:

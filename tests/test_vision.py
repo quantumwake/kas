@@ -55,7 +55,8 @@ msgs = [
         ],
     },
 ]
-paths = _resolve_images(msgs)
+paths, temps = _resolve_images(msgs)
+assert temps == paths[1:], (paths, temps)  # only the base64 one is ours to delete
 assert paths[0] == "/tmp/keep.png"
 assert paths[1].endswith(".png") and open(paths[1], "rb").read() == b"\x89PNG\r\n\x1a\nfake"
 assert _prompt_text(msgs[0]["content"]) == "x"

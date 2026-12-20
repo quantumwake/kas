@@ -10,6 +10,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .config import DEFAULT_MAX_TOKENS
+
 # Hard ceiling on requested output tokens: bounds a single request's compute so
 # a caller can't pin the GPU with max_tokens=10_000_000. Generous enough for any
 # real agentic turn; override with KAS_MAX_OUTPUT_TOKENS. Over-cap requests fail
@@ -75,7 +77,7 @@ class ToolDef(BaseModel):
 class MessagesRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
     model: str
-    max_tokens: int = Field(1024, ge=1, le=MAX_OUTPUT_TOKENS)
+    max_tokens: int = Field(DEFAULT_MAX_TOKENS, ge=1, le=MAX_OUTPUT_TOKENS)
     messages: list[Message]
     system: str | list[dict[str, Any]] | None = None
     tools: list[ToolDef] = []

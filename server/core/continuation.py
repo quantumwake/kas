@@ -19,6 +19,7 @@ from typing import Any
 
 from ..prompting import _tool_result_text
 from ..schema import MessagesRequest, ToolResultBlock
+from .cache import join_tail
 from .ports import EngineLike
 
 
@@ -78,10 +79,8 @@ def try_continuation(
       - pure tool results                       (tool loop)
       - tool results + text                     (steering injection)
       - pure text                               (next REPL/TUI message)
-    Wire-format notes: generation stops on <eos>/<turn|>/<|tool_response> and
-    the final stop token is withheld from the cache, so after tool calls the
-    tail starts directly at <|tool_response>, while a user-text turn must
-    supply the <turn|> closure itself.
+    Wire-format notes: tails are written as if the final stop token were withheld
+    from the cache; join_tail() reconciles that with what the runtime really fed.
     """
     if not engine.dialect.supports_continuation:
         return None  # trimmable-cache dialects get prefix reuse in the engine
@@ -125,4 +124,4 @@ def try_continuation(
     cached = engine.cache_snapshot(thread)
     if not cached:
         return None
-    return cached + engine.encode(tail)
+    return join_tail(cached, engine.encode(tail), getattr(engine, "stop_token_ids", ()))
