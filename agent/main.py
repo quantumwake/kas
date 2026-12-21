@@ -32,7 +32,6 @@ from .config import (
     served_info,
     served_model,
 )
-from .core.ai_wellbeing import assess_wellbeing
 from .core.compaction import compact_messages
 from .core.loop import agent_turn, run_subagent, select_tools
 from .core.prompts import COMPACT_PROMPT, SUBAGENT_HINT, SYSTEM, TRUNCATION_NOTE
@@ -52,7 +51,6 @@ __all__ = [
     "run_subagent",
     "select_tools",
     "self_skill",
-    "assess_wellbeing",
     "compact_messages",
     "ToolRunner",
     "SessionStore",

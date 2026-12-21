@@ -5,7 +5,8 @@ from .base import Command
 
 class SkillsCommand(Command):
     name = "/skills"
-    summary = "list skills (run one with /<name>)"
+    summary = "skills it can use; run one with /<name>"
+    group = "Agent"
     subcommands = (("reload", "rescan the skill folders"),)
 
     def run(self, app, arg: str) -> None:

@@ -29,7 +29,8 @@ def _picker_models(app) -> list[str]:
 
 class ModelCommand(Command):
     name = "/model"
-    summary = "switch the served model (picker, or by id / number)"
+    summary = "switch model"
+    group = "Model"
     usage = "[<id>|<n>]"
 
     def match(self, text: str) -> str | None:

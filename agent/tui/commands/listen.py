@@ -12,7 +12,8 @@ from .base import Command
 
 class ListenCommand(Command):
     name = "/listen"
-    summary = "record from the mic, transcribe, and send to the agent (voice→text)"
+    summary = "speak instead of typing"
+    group = "Images and voice"
     usage = "[seconds|install]"
     subcommands = (("install", "install mlx-whisper for voice→text"),)
 

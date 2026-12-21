@@ -18,6 +18,7 @@ import anthropic
 import httpx
 
 from . import config
+from .adapters import agents
 from .adapters.hooks import HookRunner
 from .adapters.skills import SkillStore
 from .adapters.storage.filesystem import SessionStore
@@ -26,6 +27,33 @@ from .adapters.ui.console import ConsoleIO
 from .config import served_info
 from .core.hooks import admit_prompt
 from .core.loop import agent_turn
+
+HELP = """\
+kas: an AI agent that runs on models on your own machine
+
+  kas                           start a chat (offers to start a model if none is running)
+  kas "fix the failing test"    do one task, then exit
+  kas --agent NAME              chat with one of your agents
+  kas --resume                  go on with the last session in this folder
+
+set up
+  kas agents                    your agents; `kas agents new NAME` makes one
+  kas skills                    skills the agent can use here
+  kas hooks                     your commands that run around the agent's actions
+  kas serve --model ID          start a model (then --status, --logs, --stop)
+  kas models                    models on this machine
+  kas doctor                    what this machine can run, and how to add features
+
+options
+  --yolo                        run shell commands without asking
+  --net                         allow web search and fetch
+  --art                         allow image and video generation
+  --model ID                    use this model
+  --workdir DIR                 work in another folder
+  --base-url URL                use a server on another machine
+
+In a chat, type / to see the commands. Every option: kas help all
+"""
 
 
 def _server_state() -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
@@ -67,6 +95,23 @@ def _log_tail(logf) -> str:
         return ""
     frags = [f.strip() for f in re.split(r"[\r\n]+", data) if f.strip()]
     return frags[-1] if frags else ""
+
+
+def _size(path: pathlib.Path) -> int:
+    return path.stat().st_size if path.exists() else 0
+
+
+def _failure_reason(logf: pathlib.Path, since: int) -> str:
+    """Why the server we just spawned died: the last exception it logged."""
+    with open(logf, "rb") as f:
+        f.seek(since)
+        text = f.read().decode("utf-8", "replace")
+    errors = re.findall(r"^(?:[\w.]+\.)?\w*(?:Error|Exception|Exit): .+$", text, re.M)
+    if not errors:
+        return "it stopped, or stalled, without saying why"
+    if "not supported" in errors[-1] and "Model type" in errors[-1]:
+        return f"{errors[-1]}\nThis kas is too old for that model, or the model isn't supported."
+    return errors[-1]
 
 
 def _pids_on_port(port: int) -> list[int]:
@@ -184,12 +229,14 @@ def _offer_to_start_server(base_url: str, model: str | None) -> tuple[str | None
         f"starting kas server{f' with {model}' if model else ''} — the first load "
         "pulls the model into the GPU and can take a while…"
     )
+    logf = _server_state()[2]
+    before = _size(logf)
     proc = _spawn_server(port, model=model)
-    logf = _server_state()[2]  # tail the daemon log: live download/load progress,
-    if _wait_for_server(base_url, proc, logf=logf):  # and stall detection needs it
+    # the log gives live download progress, and stall detection needs it
+    if _wait_for_server(base_url, proc, logf=logf):
         print("server ready.")
         return served_info(base_url)
-    print("server failed to start — check the log with: kas serve --logs")
+    print(f"the server didn't start: {_failure_reason(logf, before)}\nfull log: {logf}")
     return None, None
 
 
@@ -298,12 +345,26 @@ def serve_main(argv: list[str]) -> None:
         return
 
     # daemonize: spawn the SEPARATE kas-server process, detached, then wait.
+    before = _size(logf)
     proc = _spawn_server(a.port)
     print(f"starting kas server (pid {proc.pid}) on {base} — loading model…")
     if _wait_for_server(base, proc, logf):
         print(f"ready: {base}  (logs: kas serve --logs · stop: kas serve --stop)")
     else:
-        print(f"server exited early or slow to start — see {logf} (kas serve --logs)")
+        print(f"the server didn't start: {_failure_reason(logf, before)}\nfull log: {logf}")
+
+
+def make_client(base_url: str) -> anthropic.Anthropic:
+    """The server pings every few seconds during long prefills, so the stream never
+    goes silent (the read timeout is per gap, not total), and max_retries reconnects
+    on a dropped connection. The timeout is the SDK's own class: SDK 2 moved to
+    httpx2 and refuses an httpx.Timeout."""
+    return anthropic.Anthropic(
+        base_url=base_url,
+        api_key="local",
+        max_retries=3,
+        timeout=anthropic.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0),
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -311,7 +372,8 @@ def _build_parser() -> argparse.ArgumentParser:
     KAS_* envvars and the flags compose."""
     from scripts.version import kas_version
 
-    ap = argparse.ArgumentParser(prog="kas", description="kas — your local agent")
+    ap = argparse.ArgumentParser(prog="kas", description="Every option of `kas`.")
+    ap.add_argument("--agent", metavar="NAME", help="use one of your agents (see `kas agents`)")
     ap.add_argument("--version", action="version", version=f"kas {kas_version()}")
     ap.add_argument("--yolo", action="store_true", help="run bash commands without confirmation")
     ap.add_argument("--workdir", default=".", help="working directory for tools")
@@ -437,10 +499,6 @@ def _run_plain_repl(client, io, runner, store, messages: list, workdir, resume_h
                 from agent.core.self_skill import self_skill
 
                 self_skill(client, io, config.MODEL, workdir, max_tokens=config.MAX_TOKENS)
-            elif user == "/ai-wellbeing":
-                from agent.core.ai_wellbeing import assess_wellbeing
-
-                assess_wellbeing(client, io, messages, config.MODEL, workdir)
             elif user == "/spec":
                 from agent.core.spec import PROJECT_KINDS, spec_seed
 
@@ -466,7 +524,7 @@ def _run_plain_repl(client, io, runner, store, messages: list, workdir, resume_h
             else:
                 print(
                     "commands: /<skill>  /yolo  /ctx [<tokens>|max|auto|valve on|valve off]  "
-                    "/kv  /art  /status  /ai-wellbeing  exit"
+                    "/kv  /art  /status  exit"
                 )
             continue
         _repl_turn(client, io, runner, store, messages, user)
@@ -497,6 +555,14 @@ def _hooks_main(argv: list[str]) -> int:
 
 def main() -> None:
     # subcommands: `kas serve ...`, `kas doctor ...`, `kas agent ...` (bare `kas` = agent)
+    if sys.argv[1:] in (["help"], ["-h"], ["--help"]):
+        print(HELP, end="")
+        return
+    if sys.argv[1:] == ["help", "all"]:
+        _build_parser().print_help()
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == "agents":
+        sys.exit(agents.main(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "serve":
         serve_main(sys.argv[2:])
         return
@@ -529,18 +595,25 @@ def main() -> None:
             "built yet. kas refuses --sandbox rather than imply a containment it can't "
             "enforce (bash would still reach the rest of the system). Run without it."
         )
+    workdir = pathlib.Path(args.workdir).resolve()
+    agent = None
+    if args.agent:
+        known = agents.load(workdir)
+        agent = known.get(args.agent)
+        if agent is None:
+            have = f"you have: {', '.join(known)}" if known else "you have none yet"
+            sys.exit(f"no agent named {args.agent!r}; {have}. Make one: kas agents new NAME")
+    wanted_model = args.model or (agent.model if agent else None)
     config.MAX_TOKENS = args.max_tokens
     config.COMPACT_AT = args.compact_at
     config.BASE_URL = args.base_url
     served, context_limit = served_info(config.BASE_URL)
     if served is None:
         # Server down: offer to start a local one (interactive TTY only).
-        served, context_limit = _offer_to_start_server(config.BASE_URL, args.model)
-    config.MODEL = args.model or served
+        served, context_limit = _offer_to_start_server(config.BASE_URL, wanted_model)
+    config.MODEL = wanted_model or served
     if config.MODEL is None:
         sys.exit(f"server at {config.BASE_URL} is not reachable — start it with: kas serve")
-
-    workdir = pathlib.Path(args.workdir).resolve()
 
     if args.sessions:
         sessions = SessionStore.sessions(workdir)
@@ -549,18 +622,10 @@ def main() -> None:
             return
         for s in sessions:
             print(f"{s['id']}  {s['updated']}  {s['messages']:>3} msgs  {s['title']}")
-        print(f"\nresume with: python -m agent --resume <SESSION_ID> --workdir {workdir}")
+        print(f"\nresume with: kas --resume SESSION_ID --workdir {workdir}")
         return
 
-    # Resilient transport: the server pings every few seconds during long
-    # prefills so the stream never goes silent (httpx read timeout is per-gap,
-    # not total), and max_retries reconnects on a dropped connection.
-    client = anthropic.Anthropic(
-        base_url=config.BASE_URL,
-        api_key="local",
-        max_retries=3,
-        timeout=httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0),
-    )
+    client = make_client(config.BASE_URL)
 
     messages: list = []
     store = None
@@ -581,12 +646,15 @@ def main() -> None:
         if not messages:
             return  # nothing was said this session — nothing to resume
         cmd = f"kas --resume {store.id}"
+        if agent:
+            cmd += f" --agent {agent.name}"
         if workdir != pathlib.Path.cwd():
             cmd += f" --workdir {workdir}"
         print(f"\nresume this session with:\n  {cmd}")
 
     from scripts.banner import print_console
 
+    about = f"{f'agent {agent.name} · ' if agent else ''}workdir {workdir} · yolo {args.yolo}"
     if args.task:  # one-shot
         io = ConsoleIO(config.BASE_URL)
         runner = ToolRunner(
@@ -597,11 +665,11 @@ def main() -> None:
             net=args.net,
             rag=args.memory,
             context_limit=context_limit,
-            sandbox=args.sandbox,
             compact_at=config.COMPACT_AT,
             art=args.art,
+            agent=agent,
         )
-        print_console(model=config.MODEL, extra=f"workdir {workdir} · yolo {args.yolo}")
+        print_console(model=config.MODEL, extra=about)
         runner.hooks.session_id = store.id
         for line in runner.hooks.warnings():
             io.notice(f"[{line}]")
@@ -633,8 +701,8 @@ def main() -> None:
             net=args.net,
             rag=args.memory,
             context_limit=context_limit,
-            sandbox=args.sandbox,
             art=args.art,
+            agent=agent,
             theme=args.theme,
             mdui=args.mdui,
             mouse_select=args.mouse_select,
@@ -652,11 +720,11 @@ def main() -> None:
         net=args.net,
         rag=args.memory,
         context_limit=context_limit,
-        sandbox=args.sandbox,
         compact_at=config.COMPACT_AT,
         art=args.art,
+        agent=agent,
     )
-    print_console(model=config.MODEL, extra=f"workdir {workdir} · yolo {args.yolo}")
+    print_console(model=config.MODEL, extra=about)
     runner.hooks.session_id = store.id
     for line in runner.hooks.warnings():
         io.notice(f"[{line}]")

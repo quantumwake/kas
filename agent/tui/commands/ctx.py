@@ -5,7 +5,8 @@ from .base import Command
 
 class CtxCommand(Command):
     name = "/ctx"
-    summary = "show or set the context-token budget"
+    summary = "show or set how much context to use"
+    group = "Model"
     usage = "[<n>|max|auto]"
     subcommands = (
         ("max", "cap context to the model's limit"),

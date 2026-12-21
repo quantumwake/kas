@@ -41,7 +41,8 @@ NO_SPEECH_SECS = 15.0  # silence this long with nobody talking ends the conversa
 
 class ConverseCommand(Command):
     name = "/converse"
-    summary = "hands-free voice conversation with the agent (turn-based)"
+    summary = "talk back and forth, hands-free"
+    group = "Images and voice"
     usage = "(toggle)"
 
     def run(self, app, arg: str) -> None:

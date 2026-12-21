@@ -9,7 +9,8 @@ from .base import Command
 
 class VizCommand(Command):
     name = "/viz"
-    summary = "visualize per-token confidence / alternatives / entropy"
+    summary = "colour words by how sure the model is"
+    group = "Model"
     usage = "[heatmap|topk|entropy|all|off]"
     subcommands = (
         ("heatmap", "colour streamed tokens by confidence (green sure → red coin-flip)"),

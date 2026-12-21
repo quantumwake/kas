@@ -29,6 +29,7 @@ class _Usage:
 
 # --- /status breakdown via a fake app (no runtime needed) ------------------
 class _Runner:
+    agent = None
     yolo = False
     rag = False
     net = False

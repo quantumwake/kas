@@ -6,7 +6,8 @@ from .base import Command
 
 class SpecCommand(Command):
     name = "/spec"
-    summary = "guided spec wizard → SPEC.md → autonomous build"
+    summary = "plan a project with questions, then build it"
+    group = "Agent"
 
     def run(self, app, arg: str) -> None:
         if app.busy:

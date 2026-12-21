@@ -5,12 +5,14 @@ from .base import Command
 
 class StatusCommand(Command):
     name = "/status"
-    summary = "show model / yolo / rag / net / workdir / turns"
+    summary = "model, agent, folder, settings and tokens used"
+    group = "Chat"
 
     def run(self, app, arg: str) -> None:
+        agent = app.runner.agent.name if app.runner.agent else "-"
         app.body_write(
             Text(
-                f"model={app.model}  yolo={app.runner.yolo}  rag={app.runner.rag}  "
+                f"model={app.model}  agent={agent}  yolo={app.runner.yolo}  rag={app.runner.rag}  "
                 f"net={app.runner.net}  workdir={app.workdir}  turns={app.turns}",
                 style="yellow",
             )

@@ -5,7 +5,8 @@ from .base import Command
 
 class YoloCommand(Command):
     name = "/yolo"
-    summary = "toggle auto-approve — run commands without confirmation"
+    summary = "run shell commands without asking, on or off"
+    group = "Agent"
 
     def run(self, app, arg: str) -> None:
         app.runner.yolo = not app.runner.yolo

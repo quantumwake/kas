@@ -11,7 +11,8 @@ from .base import Command
 
 class ShowCommand(Command):
     name = "/show"
-    summary = "preview an image inline (half-block render) or open it externally"
+    summary = "preview an image here"
+    group = "Images and voice"
     usage = "<path> [open]|install"
     subcommands = (("install", "install Pillow for inline image preview"),)
 

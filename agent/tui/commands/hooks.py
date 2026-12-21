@@ -5,7 +5,8 @@ from .base import Command
 
 class HooksCommand(Command):
     name = "/hooks"
-    summary = "show the hooks around prompts and tool calls"
+    summary = "your commands that run around its actions"
+    group = "Agent"
     subcommands = (
         ("trust", "approve this project's hooks, as listed"),
         ("reload", "re-read the settings files"),

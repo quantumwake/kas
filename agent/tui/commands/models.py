@@ -14,7 +14,8 @@ from .base import Command
 
 class ModelsCommand(Command):
     name = "/models"
-    summary = "list resident models + GPU memory; offload with `unload <id|n>`"
+    summary = "loaded models and GPU memory; unload one"
+    group = "Model"
     usage = "[unload <id|n>]"
 
     def match(self, text: str) -> str | None:

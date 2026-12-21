@@ -73,6 +73,7 @@ deepseek · kimi · gemma · muse), auto-detected from the chat template.
 
 ```text
 kas [task]                 interactive TUI, or one-shot if a task is given
+  --agent NAME             use one of your agents
   --yolo                   run bash without per-command confirmation
   --model ID --quant Q     pick a model (GGUF quant optional)
   --base-url URL           talk to a remote server (default 127.0.0.1:8765)
@@ -84,6 +85,26 @@ kas serve --stop|--status|--logs|--no-daemon
 Env vars mirror the flags (`KAS_MODEL`, `KAS_BASE_URL`, `KAS_MAX_TOKENS`, …).
 GGUF tuning: `KAS_GGUF_QUANT`, `KAS_CTX` / `KAS_CTX_MAX`, `KAS_GPU_LAYERS`,
 `KAS_FLASH_ATTN`, `KAS_BACKEND`. Run `kas doctor` for a capability report.
+
+## Your own agents
+
+An agent is a folder: what it's for, which model it wants, and the skills it needs.
+
+```text
+~/.kas/agents/reviewer/          or .kas/agents/reviewer/ inside a project
+  AGENT.md                       its purpose, in plain words
+  skills/review-python/SKILL.md  skills only this agent has (optional)
+```
+
+```sh
+kas agents new reviewer          # makes the folder; then edit AGENT.md
+kas agents                       # list yours
+kas --agent reviewer             # chat with it
+kas --agent reviewer "review the last commit"
+```
+
+If no server is running, kas offers to start one with the agent's `model`. Example:
+[`examples/agents/reviewer`](examples/agents/reviewer).
 
 ## Skills
 

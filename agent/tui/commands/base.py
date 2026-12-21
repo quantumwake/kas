@@ -9,6 +9,7 @@ line in REGISTRY — no edits to a central dispatcher.
 class Command:
     name: str = ""  # the primary "/name"
     summary: str = ""  # one-line description for the /help menu
+    group: str = "Chat"  # heading it goes under in /help
     usage: str = ""  # arg hint shown after the name, e.g. "[enable|disable]"
     # (subcommand, description) pairs — drive both the help menu and Tab-complete.
     subcommands: tuple[tuple[str, str], ...] = ()

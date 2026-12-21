@@ -8,7 +8,8 @@ from .base import Command
 
 class SayCommand(Command):
     name = "/say"
-    summary = "toggle speaking assistant replies aloud (text→voice)"
+    summary = "read replies aloud, on or off"
+    group = "Images and voice"
     usage = "[on|off|stop]"
     subcommands = (
         ("on", "speak replies"),

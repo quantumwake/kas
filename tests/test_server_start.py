@@ -7,7 +7,9 @@ Run:  uv run python tests/test_server_start.py
 """
 
 import builtins
+import pathlib
 import sys
+import tempfile
 
 sys.path.insert(0, ".")
 
@@ -98,3 +100,23 @@ assert pick("only/this", []) == "only/this"  # no local models -> still accepts 
 print("pick_model: OK")
 
 print("all server-start tests passed")
+
+# --- a failed start says why, from this start only -------------------------
+log = pathlib.Path(tempfile.mkdtemp()) / "server.log"
+log.write_text("ValueError: an older problem\n")
+since = log.stat().st_size
+assert "without saying why" in cli._failure_reason(log, since)
+with open(log, "a") as f:
+    f.write(
+        "Traceback (most recent call last):\n  File x\nValueError: Model type foo not supported.\n"
+    )
+    f.write("\nERROR:    Application startup failed. Exiting.\n")
+why = cli._failure_reason(log, since)
+assert why.startswith("ValueError: Model type foo not supported.") and "too old" in why
+print("failed start says why: OK")
+
+# --- the client we build is one the installed SDK accepts ------------------
+# (SDK 2 refuses an httpx.Timeout, which stopped kas at startup on new installs.)
+client = cli.make_client("http://127.0.0.1:9")
+assert client.max_retries == 3 and client.timeout.read == 120.0
+print("client: OK")

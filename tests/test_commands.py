@@ -18,7 +18,7 @@ import types
 sys.path.insert(0, ".")
 
 from agent.adapters.skills import SkillStore
-from agent.tui.commands import CommandHandler
+from agent.tui.commands import REGISTRY, CommandHandler
 
 WORK = pathlib.Path(tempfile.mkdtemp())
 (WORK / ".kas/skills/review").mkdir(parents=True)
@@ -26,6 +26,8 @@ WORK = pathlib.Path(tempfile.mkdtemp())
 
 
 class FakeRunner:
+    agent = None
+
     def __init__(self) -> None:
         self.yolo = False
         self.rag = True
@@ -136,12 +138,16 @@ fire(app, "/status")
 assert any("yolo=" in w and "rag=" in w for w in app.writes)
 print("/status: OK")
 
-# 8. an unknown slash command prints the help menu (generated from the registry)
-app = FakeApp()
-fire(app, "/bogus")
-assert any("Tab to autocomplete" in w for w in app.writes)  # the menu header
-assert any("/spec" in w for w in app.writes)  # commands listed with summaries
-print("unknown command help: OK")
+# 8. /help lists every command once, in groups; /help <command> explains one; an
+# unknown command gets one line, not the whole list
+app = fire(FakeApp(), "/help")
+for cmd in REGISTRY:
+    assert sum(w.split()[:1] == [cmd.name] for w in app.writes) == 1, cmd.name
+app = fire(FakeApp(), "/help viz")
+assert any("heatmap" in w for w in app.writes) and not any("/theme" in w for w in app.writes)
+app = fire(FakeApp(), "/modle")
+assert len(app.writes) == 1 and "did you mean /model" in app.writes[0], app.writes
+print("help and unknown command: OK")
 
 # 9. a normal message while idle -> a real user turn (msg_q)
 app = FakeApp()
@@ -190,7 +196,7 @@ print("modality `install` routing: OK")
 app = fire(FakeApp(), "/review a.py")
 assert "Review a.py carefully." in app.msg_q.get_nowait()
 app = fire(FakeApp(), "/nope")
-assert app.msg_q.empty() and any("commands" in w for w in app.writes)
+assert app.msg_q.empty() and "no command or skill called /nope" in app.writes[0]
 print("/<skill> dispatch: OK")
 
 print("all command tests passed")

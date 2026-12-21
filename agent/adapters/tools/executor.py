@@ -51,6 +51,7 @@ class ToolRunner(BashToolsMixin, FileToolsMixin, ImageToolsMixin, VideoToolsMixi
         sandbox: bool = False,
         compact_at: int | None = None,
         art: bool = False,
+        agent=None,
     ) -> None:
         self.workdir = workdir
         self.yolo = yolo
@@ -73,7 +74,9 @@ class ToolRunner(BashToolsMixin, FileToolsMixin, ImageToolsMixin, VideoToolsMixi
         self.mutated = False  # any tool may have changed files this turn
         self._paths = PathResolver(workdir, sandbox=sandbox)
         self.hooks = HookRunner(workdir, io)
-        self.skills = SkillStore(workdir)
+        self.agent = agent  # adapters.agents.Agent, or None for plain kas
+        self.purpose = agent.purpose if agent else ""
+        self.skills = SkillStore(workdir, own=agent.skills_dir if agent else None)
         self._approved = False  # a hook already cleared the current call
         self.memory = Memory(workdir)  # pluggable recall backends (bm25 today)
         self.git = GitWorkspace(workdir, io, force_checkpoint=checkpoint)

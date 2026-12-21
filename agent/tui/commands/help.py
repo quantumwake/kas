@@ -1,33 +1,50 @@
+"""/help: the commands in groups, one line each. /help <command>: how to use one."""
+
+import difflib
+
 from rich.text import Text
 
 from .base import Command
 
+GROUPS = ("Chat", "Agent", "Model", "Images and voice", "Look", "Help")
+KEYS = "Esc stop · Ctrl+P save and quit · Ctrl+O write several lines · Ctrl+C copy or quit"
+
 
 class HelpCommand(Command):
-    """The fallback for an unrecognised /command — never matched directly. Renders
-    the menu from the registry, so every command (and its subcommands) lists its
-    own summary; nothing to keep in sync by hand."""
-
     name = "/help"
-    summary = "list commands and what they do"
+    summary = "this list; /help <command> for details"
+    group = "Help"
+    usage = "[<command>]"
 
     def run(self, app, arg: str) -> None:
         from . import REGISTRY
 
-        rows = [
-            (c.name + (f" {c.usage}" if c.usage else ""), c.summary, c.subcommands)
-            for c in REGISTRY
-        ]
-        rows.append(("exit", "quit kas", ()))
-        width = max(len(head) for head, _, _ in rows)
-        app.body_write(Text("commands  ·  Tab to autocomplete", style="bold #ffb000"))
-        for head, summary, subs in rows:
-            app.body_write(Text(f"  {head.ljust(width)}   {summary}", style="yellow"))
-            for sub, desc in subs:
-                app.body_write(Text(f"  {' ' * width}     {sub} — {desc}", style="dim"))
-        app.body_write(
-            Text(
-                "  keys: Tab complete · Esc stop · ^P pause · ^O compose/paste · ^C copy/quit",
-                style="dim",
-            )
-        )
+        def out(text: str, style: str = "yellow") -> None:
+            app.body_write(Text(text, style=style))
+
+        if wanted := arg.strip().lstrip("/"):
+            cmd = next((c for c in REGISTRY if c.name == f"/{wanted}"), None)
+            if cmd is None:
+                self.unknown(app, wanted)
+                return
+            out(f"{cmd.name} {cmd.usage}".rstrip(), "bold #ffb000")
+            out(f"  {cmd.summary}")
+            for sub, desc in cmd.subcommands:
+                out(f"  {cmd.name} {sub.ljust(12)} {desc}", "dim")
+            return
+        width = max(len(c.name) for c in REGISTRY)
+        for group in GROUPS:
+            out(group, "bold #ffb000")
+            for c in REGISTRY:
+                if c.group == group:
+                    out(f"  {c.name.ljust(width)}  {c.summary}")
+        out(f"keys: {KEYS}", "dim")
+
+    @staticmethod
+    def unknown(app, name: str) -> None:
+        from . import REGISTRY
+
+        known = [c.name[1:] for c in REGISTRY] + list(app.runner.skills.skills)
+        close = difflib.get_close_matches(name, known, n=1)
+        hint = f"did you mean /{close[0]}?" if close else "/help lists the commands"
+        app.body_write(Text(f"no command or skill called /{name} · {hint}", style="yellow"))

@@ -11,6 +11,7 @@ import json
 import os
 import pathlib
 import shutil
+import subprocess
 
 from . import trust
 
@@ -130,6 +131,21 @@ def disable() -> None:
         _skill_path().parent.rmdir()
 
 
+def _status() -> None:
+    """The two halves are separate: having parley, and having it on in kas."""
+    where = shutil.which("parley")
+    if where:
+        out = subprocess.run([where, "version"], capture_output=True, text=True, timeout=20).stdout
+        print(f"parley itself: {(out.splitlines() or ['installed'])[0]}  ({where})")
+    else:
+        print("parley itself: not installed")
+    print(
+        "in kas:        on for new sessions; undo with `kas parley off`"
+        if is_on()
+        else "in kas:        off; turn it on with `kas parley on`"
+    )
+
+
 def main(argv: list[str]) -> int:
     verb = argv[0] if argv else "status"
     try:
@@ -148,7 +164,7 @@ def main(argv: list[str]) -> int:
             disable()
             print("parley is off for new kas sessions")
         elif verb == "status":
-            print(f"parley: {'on' if is_on() else 'off'}")
+            _status()
         else:
             print("usage: kas parley on|off|status")
             return 2

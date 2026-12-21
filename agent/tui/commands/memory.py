@@ -21,7 +21,8 @@ from .base import Command
 
 class MemoryCommand(Command):
     name = "/memory"
-    summary = "inspect, search & manage local memory stores"
+    summary = "its local memory of your code, docs and sessions"
+    group = "Agent"
     usage = "[on|off|search|reindex|clear|enable|disable|install]"
     subcommands = (
         ("search", "run a recall query and show hits — /memory search <q>"),
