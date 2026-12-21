@@ -60,6 +60,8 @@ WITH_PKGS="${KAS_WITH-$(read_saved_features)}"
 [ -z "$WITH_PKGS" ] && WITH_PKGS="$DEFAULT_WITH"
 WITH_FLAGS=""
 for p in $WITH_PKGS; do WITH_FLAGS="$WITH_FLAGS --with $p"; done
+# A bare "mflux" lets uv pick a years-old mflux just to get the newest mlx.
+WITH_FLAGS=$(printf '%s' "$WITH_FLAGS" | sed -E 's/--with mflux( |$)/--with mflux>=0.18\1/g')
 [ -n "$WITH_PKGS" ] && say "  bundling features: $WITH_PKGS"
 
 # --- install --------------------------------------------------------------

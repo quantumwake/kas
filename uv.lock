@@ -1221,6 +1221,7 @@ source = { editable = "." }
 dependencies = [
     { name = "anthropic" },
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "huggingface-hub", version = "1.18.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'darwin'" },
     { name = "huggingface-hub", version = "1.33.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'darwin'" },
     { name = "mlx-lm", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'" },
@@ -1294,6 +1295,7 @@ requires-dist = [
     { name = "ddgs", marker = "extra == 'web'", specifier = ">=8.0" },
     { name = "en-core-web-sm", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'tts'", url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl" },
     { name = "fastapi", specifier = ">=0.115" },
+    { name = "httpx", specifier = ">=0.27" },
     { name = "huggingface-hub" },
     { name = "kas", extras = ["web", "art", "video", "memory", "vision", "voice", "tts", "preview"], marker = "extra == 'all'" },
     { name = "llama-cpp-python", marker = "extra == 'memory-gguf'", specifier = ">=0.2" },

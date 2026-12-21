@@ -235,18 +235,18 @@ injected = [
 assert injected, "steering text should be injected alongside the tool result"
 print("steering injection: OK")
 
-# 4. dropped connection reconnects (no partial shown yet) then succeeds
-import httpx  # noqa: E402
-
+# 4. dropped connection reconnects (no partial shown yet) then succeeds, for
+# every transport the SDK may be built on
 _orig_sleep = loopmod.time.sleep
 loopmod.time.sleep = lambda *a: None  # don't actually back off during the test
 try:
-    script = [{"raise": httpx.RemoteProtocolError("boom")}, text_turn("recovered")]
-    messages, io, runner = _run(script)
+    for drop in loopmod.RAW_DROPS:
+        messages, io, runner = _run([{"raise": drop("boom")}, text_turn("recovered")])
+        said = [n for n in io.notices if "connection dropped" in n and "reconnecting 1/3" in n]
+        assert said, io.notices
+        assert io.deltas == [("text", "recovered")]
 finally:
     loopmod.time.sleep = _orig_sleep
-assert any("connection dropped" in n and "reconnecting 1/3" in n for n in io.notices), io.notices
-assert io.deltas == [("text", "recovered")]
 print("reconnect on dropped connection: OK")
 
 # 5. pause: abort immediately, paused -> clean return, nothing raised
