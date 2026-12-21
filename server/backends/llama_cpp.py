@@ -724,7 +724,7 @@ class LlamaCppEngine:
         with self._lock:
             self._llm.close()
 
-    def request_cancel(self) -> bool:
+    def request_cancel(self, thread: str | None = None) -> bool:
         active = bool(self.stats.get("active"))
         self._cancel.set()
         return active

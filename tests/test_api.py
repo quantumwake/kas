@@ -43,7 +43,7 @@ class FakeEngine:
             text="", done=True, prompt_tokens=42, generation_tokens=33, finish_reason="stop"
         )
 
-    def request_cancel(self):
+    def request_cancel(self, thread=None):
         return False  # no job active in this synchronous fake
 
 

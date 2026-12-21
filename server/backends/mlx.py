@@ -9,8 +9,9 @@ MLX GPU streams are bound to the thread that creates them, and FastAPI serves
 sync endpoints from a thread pool — so generation must never run on whichever
 pool thread happens to handle the request ("There is no Stream(gpu, 1) in
 current thread"). A single worker thread performs the mlx_lm import, the model
-load, and every generation. This also serializes requests, which MLX requires
-anyway.
+load, and every generation. Conversations share that thread through one batch
+(mlx_batch.py): each pass makes a token for all of them. Models whose caches can't
+be batched take turns instead, one whole request at a time.
 
 Why this backend is one cohesive module (not split like the agent's tui/ package):
 every operation here — load, slot/KV-cache management, generation, on-disk KV
@@ -37,6 +38,8 @@ from ..core.ports import GenChunk
 from ..core.stops import StopFilter
 from ._gpu import GPU_LOCK as _GPU_LOCK
 from ._gpu import SERIALIZE as _SERIALIZE_GPU
+from .mlx_batch import ENABLED as BATCHING
+from .mlx_batch import Batcher, Request, can_batch
 
 log = logging.getLogger("kas")
 
@@ -46,7 +49,11 @@ log = logging.getLogger("kas")
 # or truncates context. Set KAS_KV_BITS="" to disable.
 KV_BITS = int(os.environ.get("KAS_KV_BITS", "8") or 0) or None
 KV_GROUP_SIZE = 64
-MAX_CACHE_SLOTS = int(os.environ.get("KAS_CACHE_SLOTS", "4"))
+# Finished turns keep their KV cache, so the next one reads only what's new. We keep up
+# to MAX_CACHE_SLOTS conversations within a memory budget, and a few whatever they weigh.
+MAX_CACHE_SLOTS = int(os.environ.get("KAS_CACHE_SLOTS", "64"))
+MIN_CACHE_SLOTS = min(4, MAX_CACHE_SLOTS)
+CACHE_GB = float(os.environ.get("KAS_CACHE_GB", "0"))  # 0 = an eighth of the GPU's memory
 # Below this, decode is fast anyway — keep full precision.
 QUANTIZED_KV_START = int(os.environ.get("KAS_KV_START", "8192"))
 # Emit a keep-alive chunk if the worker produces nothing for this long, so a
@@ -61,6 +68,11 @@ PING_SECONDS = float(os.environ.get("KAS_PING_SECONDS", "5"))
 PREFILL_STEP = int(os.environ.get("KAS_PREFILL_STEP", "512"))
 
 
+# How long one model may keep the GPU while another resident model waits for it.
+GPU_TURN_SECONDS = 1.0
+_CLOSE = object()
+
+
 class _Cancelled(Exception):
     """Raised from the prefill progress callback to abort an in-flight job.
     Prefill emits no tokens, so checking a flag between yields can't interrupt
@@ -70,7 +82,9 @@ class _Cancelled(Exception):
 class MlxEngine:
     def __init__(self, model_id: str) -> None:
         self.model_id = model_id
-        self._jobs: queue.Queue[tuple[queue.Queue, threading.Event, Callable]] = queue.Queue()
+        self._jobs: queue.Queue[Any] = queue.Queue()  # a Request, a job tuple, or _CLOSE
+        self._batch = Batcher(self)
+        self._batchable = False
         self._active_cancel: threading.Event | None = None  # in-flight job's cancel flag
         self._ready = threading.Event()
         self._load_error: BaseException | None = None
@@ -98,6 +112,7 @@ class MlxEngine:
             try:
                 import mlx.core as mx
                 from mlx_lm import load, stream_generate
+                from mlx_lm.generate import BatchGenerator
                 from mlx_lm.models.cache import (
                     KVCache,
                     can_trim_prompt_cache,
@@ -114,6 +129,7 @@ class MlxEngine:
                 ) from exc
 
             self._KVCache = KVCache
+            self._BatchGenerator = BatchGenerator
             self._stream_generate = stream_generate
             self._make_sampler = make_sampler
             self._make_prompt_cache = make_prompt_cache
@@ -129,7 +145,9 @@ class MlxEngine:
             mx.set_default_device(mx.gpu)
             # Pin weights in the GPU working set so macOS can't page them out
             # under memory pressure (matters for the 33 GB 8-bit quant).
-            mx.set_wired_limit(mx.device_info()["max_recommended_working_set_size"])
+            limit = mx.device_info()["max_recommended_working_set_size"]
+            mx.set_wired_limit(limit)
+            self._cache_budget = CACHE_GB * 1e9 or limit / 8
             log.info("device: %s (metal=%s)", mx.default_device(), mx.metal.is_available())
             self._load_model(self.model_id)
         except BaseException as exc:
@@ -138,39 +156,98 @@ class MlxEngine:
             return
         self._ready.set()
 
+        self._serve()
+
+    def _serve(self) -> None:
+        """The worker's loop: one pass of the batch at a time, taking in new work
+        between passes. Jobs that need the model to themselves (a swap, or a turn on
+        the unbatched path) wait until the batch has drained, and hold up new turns
+        meanwhile so they do get their go."""
+        batch, exclusive, quick = self._batch, None, None
+        locked, since = False, 0.0
         while True:
-            job = self._jobs.get()
-            if job is None:  # close() sentinel — exit so this engine can be GC'd
-                self._model = self._tokenizer = self._slots = None
-                return
-            out_q, cancel, produce = job
-            self._active_cancel = cancel  # exposed to request_cancel() + on_prefill
-            # Serialize ALL GPU work across engines: hold the process-wide lock for
-            # the whole generation so two resident models can't submit overlapping
-            # Metal command buffers (which trips the GPU watchdog -> hard abort).
-            locked = _SERIALIZE_GPU
-            if locked:
+            if not exclusive:
+                try:
+                    job = self._jobs.get(block=not batch.busy)
+                except queue.Empty:
+                    job = None
+                if job is _CLOSE:  # exit so this engine can be GC'd
+                    batch.close(RuntimeError("the model was unloaded"))
+                    self._model = self._tokenizer = self._slots = None
+                    return
+                if isinstance(job, Request):
+                    batch.add(job)
+                    continue  # collect everyone who is here before the next pass
+                if job and job[3]:
+                    exclusive = job
+                elif job:
+                    quick = job  # doesn't touch the batch: fits between two passes
+            # Hold the process-wide GPU lock across passes, so two resident models can't
+            # submit overlapping Metal command buffers (the GPU watchdog aborts the whole
+            # process), but let go now and then or the other model would never get a turn.
+            if _SERIALIZE_GPU and not locked:
                 _GPU_LOCK.acquire()
-            items = produce()
+                locked, since = True, time.monotonic()
             try:
-                for item in items:
-                    if cancel.is_set():
-                        break
-                    out_q.put(("item", item))
-                items.close()  # run its cleanup HERE, while we still hold the GPU
-                out_q.put(("done", None))
-            except BaseException as exc:  # propagate to the consumer
-                out_q.put(("error", exc))
+                if quick:
+                    self._run_job(quick)
+                    quick = None
+                elif batch.busy:
+                    batch.step()
+                    self.stats = self._batch_stats()
+                elif exclusive:
+                    batch.close()
+                    self._run_job(exclusive)
+                    exclusive = None
             finally:
-                if locked:
+                idle = not batch.busy and not exclusive
+                if locked and (idle or time.monotonic() - since > GPU_TURN_SECONDS):
+                    batch.settle()
                     _GPU_LOCK.release()
-                self._active_cancel = None
+                    locked = False
+                    if not idle:
+                        time.sleep(0.001)  # a plain Lock isn't fair: let a waiter in
+
+    def _batch_stats(self) -> dict[str, Any]:
+        live = self._batch._live()
+        if not live:
+            return {"active": False}
+        return {**live[0].stats(), "requests": len(live)}
+
+    def stats_for(self, thread: str) -> dict[str, Any]:
+        """One conversation's progress, for its own keep-alive pings."""
+        return self._batch.stats_for(thread) or self.stats
+
+    def _new_batch_generator(self, size: int):
+        return self._BatchGenerator(
+            self.model,
+            stop_tokens=[[t] for t in self.stop_token_ids],
+            completion_batch_size=size,
+            prefill_batch_size=size,
+            prefill_step_size=PREFILL_STEP,
+        )
+
+    def _run_job(self, job: tuple[queue.Queue, threading.Event, Callable, bool]) -> None:
+        out_q, cancel, produce, _alone = job
+        self._active_cancel = cancel  # exposed to request_cancel() + on_prefill
+        items = produce()
+        try:
+            for item in items:
+                if cancel.is_set():
+                    break
+                out_q.put(("item", item))
+            items.close()  # run its cleanup HERE, while we still hold the GPU
+            out_q.put(("done", None))
+        except BaseException as exc:  # propagate to the consumer
+            out_q.put(("error", exc))
+        finally:
+            self._active_cancel = None
 
     def close(self) -> None:
         """Stop the worker and drop model references so the registry can evict this
         engine and free its GPU memory. Best-effort; safe to call more than once."""
         try:
-            self._jobs.put(None)  # sentinel breaks the worker loop
+            self._jobs.put(_CLOSE)  # sentinel breaks the worker loop
         except Exception:
             pass
 
@@ -184,14 +261,21 @@ class MlxEngine:
         self.model_id = model_id
         self.context_length = self._detect_context_length()
         try:
-            self.n_layers = len(self._make_prompt_cache(self.model))  # one cache per layer
+            layers = self._make_prompt_cache(self.model)  # one cache per layer
+            self.n_layers = len(layers)
+            self._batchable = BATCHING and can_batch(layers)
         except Exception:
-            self.n_layers = None
+            self.n_layers, self._batchable = None, False
         self.dialect = detect_dialect(getattr(self.tokenizer, "chat_template", None), self.model_id)
         self.stop_token_ids = frozenset(getattr(self.tokenizer, "eos_token_ids", None) or ())
         self._slots = {}
         self._slot_order = []
-        log.info("model loaded in %.1fs (dialect: %s)", time.time() - t0, self.dialect.name)
+        log.info(
+            "model loaded in %.1fs (dialect: %s, %s)",
+            time.time() - t0,
+            self.dialect.name,
+            "batching" if self._batchable else "one request at a time",
+        )
 
     def _detect_context_length(self) -> int | None:
         """Native context window (max_position_embeddings). Checked across the
@@ -231,30 +315,48 @@ class MlxEngine:
         """Forget a slot's cache, so the next turn prefills cleanly."""
         slot.update(cache=None, tokens=[], saved_offset=0, quantized=False)
 
+    @staticmethod
+    def _new_slot() -> dict[str, Any]:
+        # append_only: has this thread only ever grown by append (no trim)?
+        #   Continuation threads stay True and get KV quantized for free.
+        # quantized: do the cache's full-attention layers hold quantized KV?
+        #   (a quantized cache can't be trimmed — see reuse_cache).
+        return {
+            "cache": None,
+            "tokens": [],
+            "append_only": True,
+            "quantized": False,
+            "saved_offset": 0,
+        }  # positions already persisted to disk (KV-resume)
+
     def _slot(self, key: str) -> dict[str, Any]:
         """Worker-thread only: the named thread's slot, creating/evicting LRU."""
         slot = self._slots.get(key)
         if slot is None:
-            if len(self._slot_order) >= MAX_CACHE_SLOTS:
-                evict = self._slot_order.pop(0)
-                self._slots.pop(evict, None)
-                log.info("evicted cache slot %r (LRU)", evict)
-            # append_only: has this thread only ever grown by append (no trim)?
-            #   Continuation threads stay True and get KV quantized for free.
-            # quantized: do the cache's full-attention layers hold quantized KV?
-            #   (a quantized cache can't be trimmed — see reuse_cache).
-            slot = {
-                "cache": None,
-                "tokens": [],
-                "append_only": True,
-                "quantized": False,
-                "saved_offset": 0,
-            }  # positions already persisted to disk (KV-resume)
+            slot = self._new_slot()
             self._slots[key] = slot
         else:
             self._slot_order.remove(key)
         self._slot_order.append(key)  # most-recently-used last
         return slot
+
+    def _trim_slots(self) -> None:
+        """Worker-thread only: drop the caches of the conversations idle the longest.
+        The first few are always kept; past that, as many as fit the memory budget."""
+
+        def size(slot: dict[str, Any]) -> int:
+            return sum(getattr(layer, "nbytes", 0) for layer in slot["cache"] or ())
+
+        idle = [k for k in self._slot_order if not self._slots[k].get("busy")]
+        total = sum(size(self._slots[k]) for k in idle)
+        for key in idle:
+            if len(self._slot_order) <= MIN_CACHE_SLOTS:
+                return
+            if total <= self._cache_budget and len(self._slot_order) <= MAX_CACHE_SLOTS:
+                return
+            total -= size(self._slots.pop(key))
+            self._slot_order.remove(key)
+            log.info("evicted cache slot %r (LRU)", key)
 
     def swap(self, model_id: str) -> None:
         """Swap the served model; blocks until loaded (or raises on failure)."""
@@ -271,22 +373,25 @@ class MlxEngine:
 
         list(self._submit(produce))
 
-    def request_cancel(self) -> bool:
-        """Signal the in-flight job (if any) to stop — interrupts a long prefill
-        (via the progress callback) and generation (between tokens). Callable
-        from any thread; returns whether a job was active. Lets a client abort
-        immediately instead of waiting for prefill to finish, which also frees
-        the worker so a queued model swap can run."""
-        c = self._active_cancel
+    def request_cancel(self, thread: str | None = None) -> bool:
+        """Stop a conversation's turn (and its subagents'), or everything when no thread
+        is named: it leaves the batch between two passes, mid-prompt too. Callable from
+        any thread; returns whether there was anything to stop."""
+        hit = self._batch.cancel(thread)
+        c = self._active_cancel  # the unbatched path and swaps run one job at a time
         if c is not None:
             c.set()
             return True
-        return False
+        return hit
 
-    def _submit(self, produce: Callable[[], Iterator[Any]]) -> Iterator[Any]:
+    def _submit(self, produce: Callable[[], Iterator[Any]], alone: bool = True) -> Iterator[Any]:
+        """Run produce() on the worker. `alone`: only once the batch has drained."""
         out_q: queue.Queue = queue.Queue()
         cancel = threading.Event()
-        self._jobs.put((out_q, cancel, produce))
+        return self._consume((out_q, cancel, produce, alone), out_q, cancel)
+
+    def _consume(self, job: Any, out_q: queue.Queue, cancel: threading.Event) -> Iterator[Any]:
+        self._jobs.put(job)  # on first next(): nobody listening, nothing queued
         try:
             while True:
                 try:
@@ -372,6 +477,60 @@ class MlxEngine:
         except Exception:
             return None
 
+    def _reuse_cache(self, slot: dict[str, Any], full: list[int], plan_only: bool = False) -> int:
+        """Trim/reset this thread's KV cache to the longest shared prefix.
+
+        Agent transcripts are append-only, so consecutive requests on the
+        same thread share a long prefix — reusing it skips most prefill.
+        With plan_only, just say how much would be reused.
+        """
+        common = 0
+        if slot["cache"] is not None:
+            tokens = slot["tokens"]
+            common = longest_common_prefix(tokens, full)
+            excess = len(tokens) - common
+            if plan_only:
+                keep = excess == 0 or (common > 0 and self._can_trim(slot["cache"]))
+                return common if keep else 0
+            if excess > 0:
+                trimmed = (
+                    common > 0
+                    and self._can_trim(slot["cache"])
+                    and self._trim(slot["cache"], excess) == excess
+                )
+                if trimmed:
+                    # A live trim succeeded, so this thread genuinely uses
+                    # the trimmable-cache path; stop quantizing it (a
+                    # quantized cache can't be trimmed). Threads that only
+                    # ever append (the continuation case) never reach here,
+                    # so they keep quantizing exactly as before.
+                    slot["append_only"] = False
+                    slot["tokens"] = tokens[:common]
+                else:
+                    # Rotated sliding window, or quantized (untrimmable)
+                    # layers — must reset and re-prefill. Log when it's the
+                    # quantization cliff so it's measurable, not silent.
+                    if slot["quantized"]:
+                        log.info(
+                            "cache reset: %d-token trim needed but cache is "
+                            "quantized (untrimmable) — full re-prefill",
+                            excess,
+                        )
+                    slot["cache"] = None
+        if plan_only:
+            return 0
+        if slot["cache"] is None:
+            # Fresh cache: append-only again until a trim proves otherwise,
+            # so post-reset threads resume quantizing like the original did.
+            common = 0
+            slot["cache"] = self._make_prompt_cache(self.model)
+            slot["tokens"] = []
+            slot["quantized"] = False
+            slot["append_only"] = True
+            slot["saved_offset"] = 0
+            slot["persist_reset"] = True  # on-disk deltas are now stale
+        return common
+
     def generate(
         self,
         prompt_tokens: list[int],
@@ -383,54 +542,6 @@ class MlxEngine:
         persist_dir: str | None = None,
         viz: bool = False,
     ) -> Iterator[GenChunk]:
-        def reuse_cache(slot: dict[str, Any], full: list[int]) -> int:
-            """Trim/reset this thread's KV cache to the longest shared prefix.
-
-            Agent transcripts are append-only, so consecutive requests on the
-            same thread share a long prefix — reusing it skips most prefill.
-            """
-            common = 0
-            if slot["cache"] is not None:
-                tokens = slot["tokens"]
-                common = longest_common_prefix(tokens, full)
-                excess = len(tokens) - common
-                if excess > 0:
-                    trimmed = (
-                        common > 0
-                        and self._can_trim(slot["cache"])
-                        and self._trim(slot["cache"], excess) == excess
-                    )
-                    if trimmed:
-                        # A live trim succeeded, so this thread genuinely uses
-                        # the trimmable-cache path; stop quantizing it (a
-                        # quantized cache can't be trimmed). Threads that only
-                        # ever append (the continuation case) never reach here,
-                        # so they keep quantizing exactly as before.
-                        slot["append_only"] = False
-                        slot["tokens"] = tokens[:common]
-                    else:
-                        # Rotated sliding window, or quantized (untrimmable)
-                        # layers — must reset and re-prefill. Log when it's the
-                        # quantization cliff so it's measurable, not silent.
-                        if slot["quantized"]:
-                            log.info(
-                                "cache reset: %d-token trim needed but cache is "
-                                "quantized (untrimmable) — full re-prefill",
-                                excess,
-                            )
-                        slot["cache"] = None
-            if slot["cache"] is None:
-                # Fresh cache: append-only again until a trim proves otherwise,
-                # so post-reset threads resume quantizing like the original did.
-                common = 0
-                slot["cache"] = self._make_prompt_cache(self.model)
-                slot["tokens"] = []
-                slot["quantized"] = False
-                slot["append_only"] = True
-                slot["saved_offset"] = 0
-                slot["persist_reset"] = True  # on-disk deltas are now stale
-            return common
-
         def produce() -> Iterator[GenChunk]:
             sampler = self._make_sampler(
                 temp=temperature if temperature is not None else 0.7,
@@ -438,7 +549,7 @@ class MlxEngine:
             )
             full = list(prompt_tokens)
             slot = self._slot(cache_key)
-            cached = reuse_cache(slot, full)
+            cached = self._reuse_cache(slot, full)
             stops = StopFilter(stop_sequences)
             last = None
             gen_ids: list[int] = []
@@ -533,6 +644,7 @@ class MlxEngine:
                     self._reset_slot(slot)
                 else:
                     slot["tokens"] = held
+                self._trim_slots()
                 self.stats = {"active": False}
             if persist_dir and slot["cache"] is not None:
                 # Append this turn's KV delta to disk (worker thread → mlx-safe).
@@ -549,7 +661,21 @@ class MlxEngine:
                 finish_reason=finish,
             )
 
-        return self._submit(produce)
+        if not self._batchable:
+            return self._submit(produce)
+        req = Request(
+            prompt=list(prompt_tokens),
+            max_tokens=max_tokens,
+            sampler=self._make_sampler(
+                temp=temperature if temperature is not None else 0.7,
+                top_p=top_p if top_p is not None else 0.95,
+            ),
+            stops=StopFilter(stop_sequences),
+            cache_key=cache_key,
+            persist_dir=persist_dir,
+            viz=viz,
+        )
+        return self._consume(req, req.out_q, req.cancel)
 
     # --- KV-cache persistence (warm --resume) --------------------------------
     # Incremental: each turn appends only the new positions' KV to a numbered
@@ -602,7 +728,7 @@ class MlxEngine:
             from ..core import kvpersist
 
             slot = self._slot(thread)
-            if slot.get("cache") is not None and slot.get("tokens"):
+            if slot.get("busy") or (slot.get("cache") is not None and slot.get("tokens")):
                 yield "warm"  # already in memory; nothing to load
                 return
             try:
@@ -648,4 +774,5 @@ class MlxEngine:
                 self._reset_slot(slot)
                 yield "cold"
 
-        return (list(self._submit(produce)) or ["cold"])[-1]
+        said = [x for x in self._submit(produce, alone=False) if isinstance(x, str)]
+        return (said or ["cold"])[-1]

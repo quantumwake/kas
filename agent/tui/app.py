@@ -397,10 +397,11 @@ class AgentApp(CommandHandler, StatsPanel, WorkerLoops, App):
     def _cancel_server(self) -> None:
         """Fire POST /v1/cancel off-thread so Escape stays instant."""
         base = self.base_url.rstrip("/")
+        headers = {"x-agent-thread": self.store.id}  # others on this server go on
 
         def post() -> None:
             try:
-                httpx.post(base + "/v1/cancel", timeout=3)
+                httpx.post(base + "/v1/cancel", headers=headers, timeout=3)
             except Exception:
                 pass
 

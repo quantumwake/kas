@@ -82,8 +82,9 @@ class EngineLike(Protocol):
         """Hot-swap the served model; blocks until loaded (or raises)."""
         ...
 
-    def request_cancel(self) -> bool:
-        """Interrupt the in-flight generation; True if one was active."""
+    def request_cancel(self, thread: str | None = None) -> bool:
+        """Interrupt generation; True if any was active. A backend that serves several
+        conversations at once stops only `thread` and its subagents when it's named."""
         ...
 
     def ping_status(self) -> dict[str, Any]:
