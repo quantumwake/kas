@@ -205,7 +205,7 @@ class MlxVlmEngine:
         self.dialect.supports_continuation = False
         self.model_id = model_id
 
-    def request_cancel(self) -> bool:
+    def request_cancel(self, thread: str | None = None) -> bool:
         active = self.stats.get("active", False)
         self._cancel = True
         return bool(active)

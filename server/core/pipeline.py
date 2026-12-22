@@ -116,7 +116,8 @@ def run(
         # Carry live generation detail so a quiet stream is still informative:
         # phase, tokens produced, tok/s, elapsed; lets the client render a real
         # progress line instead of a bare heartbeat.
-        s = engine.stats if engine else {}
+        progress = getattr(engine, "stats_for", None)  # this turn's own, if it knows
+        s = progress(thread) if progress else engine.stats
         return {
             "kind": "ping",
             "phase": s.get("phase"),

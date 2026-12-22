@@ -149,6 +149,31 @@ A project's hooks are **off until you approve them** (`/hooks`, then `/hooks tru
 or `kas hooks trust`), and any edit to the file needs a new approval. Hooks guard
 against mistakes; they aren't a sandbox. Example: [`examples/hooks`](examples/hooks).
 
+## Several users at once
+
+On Apple Silicon, one server answers many conversations together: each pass through the
+model makes one token for every active reply. Every conversation keeps its own cache, so a
+follow-up only reads what's new. Muse Glimmer 1.5 4-bit on an M3 Max, everybody starting at
+the same moment with a page of code:
+
+| Users | Follow-up starts after | Speed of each reply |
+|---|---|---|
+| 1 | 0.5 s | 15 tok/s |
+| 4 | 1.5 s | 6 tok/s |
+| 16 | 3.4 s | 5 tok/s |
+
+The first reply takes longer, because long prompts are read one after the other: typically
+5 s with one user, 44 s with eight.
+
+| Setting | Default | |
+|---|---|---|
+| `KAS_BATCH_SIZE` | 16 | most replies at once; the rest wait their turn |
+| `KAS_CACHE_GB` | 1/8 of the GPU's memory | caches kept for conversations that are idle |
+| `KAS_REPLY_SHARE` | 0.5 | higher favours running replies, lower favours new prompts |
+| `KAS_BATCH=0` | | one request at a time, with the cache of long chats squeezed to 8 bits |
+
+GGUF and vision models still answer one request at a time.
+
 ## Using another harness
 
 The server speaks the Anthropic Messages API, so other agents can use it too. For

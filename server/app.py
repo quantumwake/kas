@@ -246,19 +246,20 @@ def unload_model(payload: dict[str, Any]):
 
 
 @app.post("/v1/cancel")
-def cancel_generation() -> dict[str, Any]:
-    """Interrupt the in-flight generation NOW (including a long prefill). With the
-    registry, cancels whichever loaded model is actively generating."""
+def cancel_generation(request: Request) -> dict[str, Any]:
+    """Interrupt generation NOW (including a long prefill). With an x-agent-thread
+    header, only that conversation and its subagents; other people's turns go on."""
+    thread = request.headers.get("x-agent-thread")
     if REGISTRY is not None:
         active = False
         for mid in REGISTRY.loaded():
             e = REGISTRY.peek(mid)
             if e is not None and getattr(e, "stats", {}).get("active"):
-                active = e.request_cancel() or active
+                active = e.request_cancel(thread) or active
         return {"ok": True, "active": active}
     if engine is None:
         return {"ok": False, "active": False}
-    return {"ok": True, "active": engine.request_cancel()}
+    return {"ok": True, "active": engine.request_cancel(thread)}
 
 
 @app.get("/v1/stats")

@@ -24,4 +24,11 @@ SCRIPTS = sorted(p.name for p in HERE.glob("test_*.py") if p.name != "test_scrip
 def test_characterization_script(script: str) -> None:
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
-    runpy.run_path(str(HERE / script), run_name="__main__")
+    # a script that can't run here (no MLX on Linux, say) skips itself with a
+    # clean sys.exit(0): a skip, not a failure. Any other exit code still fails.
+    try:
+        runpy.run_path(str(HERE / script), run_name="__main__")
+    except SystemExit as e:
+        if e.code not in (0, None):
+            raise
+        pytest.skip(f"{script} exited early (exit 0)")
