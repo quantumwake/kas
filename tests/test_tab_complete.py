@@ -46,10 +46,8 @@ async def _t() -> None:
         print("unique prefix -> full completion: OK")
 
         # shared prefix among many: extend + trail a space (a subcommand follows)
-        assert await tab("/ai") == "/ai-wellbeing ", inp.value
-        # next Tab walks into the subcommand
-        assert await tab("/ai-wellbeing ") == "/ai-wellbeing chart ", inp.value
-        print("shared prefix + subcommand chaining: OK")
+        assert await tab("/hoo") == "/hooks ", inp.value
+        print("trailing space before a subcommand: OK")
 
         # a command that takes args trails a space so you can type the arg
         assert await tab("/memory") == "/memory ", inp.value
@@ -68,6 +66,25 @@ async def _t() -> None:
         await pilot.pause(0.05)
         assert inp.value == "hello"
         print("non-command Tab left alone: OK")
+
+        # the live menu: shown while a /command is typed, arrows pick, Esc clears it
+        menu, body = app.query_one("#menu"), app.query_one("#body")
+        inp.value = "/th"
+        await pilot.pause(0.05)
+        assert menu.display and menu.picked() is None
+        lines = len(body.lines)
+        await pilot.press("escape")
+        await pilot.pause(0.05)
+        assert not menu.display and inp.value == "" and len(body.lines) == lines
+        inp.value = "/stat"  # /stats, then /status
+        await pilot.pause(0.05)
+        await pilot.press("down", "down", "up")
+        await pilot.pause(0.05)
+        assert menu.picked() == "/stats"
+        await pilot.press("enter")
+        await pilot.pause(0.1)
+        assert app.stats_on and not menu.display and inp.value == ""
+        print("live menu: OK")
 
 
 asyncio.run(_t())

@@ -29,6 +29,16 @@ from .toolspec import (
 )
 from .transcript import turn_label
 
+# What a dropped connection looks like below the SDK. SDK 1 uses httpx, SDK 2 httpx2,
+# and the two share no base class, so we catch whichever are installed.
+RAW_DROPS: tuple[type[Exception], ...] = (httpx.TimeoutException, httpx.RemoteProtocolError)
+try:
+    import httpx2
+
+    RAW_DROPS += (httpx2.TimeoutException, httpx2.RemoteProtocolError)
+except ImportError:
+    pass
+
 _subagent_seq = 0
 
 
@@ -123,12 +133,17 @@ def select_tools(runner, is_subagent: bool) -> list:
     return tools
 
 
-def system_prompt(is_subagent: bool) -> str:
-    return SYSTEM if is_subagent else f"{SYSTEM}\n\n{SUBAGENT_HINT}"
+def system_prompt(is_subagent: bool, purpose: str = "") -> str:
+    """`purpose` is the named agent's (kas --agent). Subagents don't get it: they're
+    helpers with one task, and the task says what they need."""
+    if is_subagent:
+        return SYSTEM
+    role = f"\n\n# Your purpose\n{purpose}" if purpose else ""
+    return f"{SYSTEM}\n\n{SUBAGENT_HINT}{role}"
 
 
 def _stream_response(
-    client, messages, tools, headers, model, max_tokens, is_subagent, io, partial: list
+    client, messages, tools, headers, model, max_tokens, system, io, partial: list
 ):
     """Open the streaming request, render thinking/text deltas to `io`, and
     accumulate them into `partial` (a caller-owned list, so already-shown content
@@ -143,7 +158,7 @@ def _stream_response(
     with client.with_options(max_retries=0).messages.stream(
         model=model,
         max_tokens=max_tokens,
-        system=system_prompt(is_subagent),
+        system=system,
         tools=tools,
         thinking={"type": "adaptive"},
         messages=messages,
@@ -246,13 +261,14 @@ def agent_turn(
     if model is None:
         raise ValueError("no model resolved — is the server running?")
     tools = select_tools(runner, is_subagent)
+    system = system_prompt(is_subagent, getattr(runner, "purpose", ""))
     # A compaction must send exactly what a normal turn sends, or it misses the cache.
     compact_kw = {
         "store": store,
         "thread": thread,
         "max_tokens": max_tokens,
         "tools": tools,
-        "system": system_prompt(is_subagent),
+        "system": system,
         "persist_kv": runner.persist_kv,
     }
     # Tell the server which session dir to persist/rehydrate this thread's KV
@@ -279,17 +295,16 @@ def agent_turn(
         partial: list[dict] = []  # accumulated deltas, kept if interrupted
         try:
             response, aborted = _stream_response(
-                client, messages, tools, headers, model, max_tokens, is_subagent, io, partial
+                client, messages, tools, headers, model, max_tokens, system, io, partial
             )
         except (
             anthropic.APITimeoutError,
             anthropic.APIConnectionError,
             # A read timeout (or server-side disconnect) raised mid-SSE-iteration
-            # isn't always wrapped by the SDK — the raw httpx error escapes here.
+            # isn't always wrapped by the SDK — the raw transport error escapes here.
             # Treat it the same as a dropped connection so it reconnects instead
             # of leaking to the TUI's generic error branch.
-            httpx.TimeoutException,
-            httpx.RemoteProtocolError,
+            *RAW_DROPS,
         ) as exc:
             io.stream_finished(None)
             if partial or reconnects >= 3:

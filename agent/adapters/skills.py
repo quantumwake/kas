@@ -20,7 +20,7 @@ import yaml
 from . import trust
 
 _FRONTMATTER = re.compile(r"\A---[ \t]*\n(.*?)\n---[ \t]*(?:\n|\Z)(.*)\Z", re.S)
-_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
 # Local models re-read this listing on every cold prefill, so keep each entry short.
 MAX_DESCRIPTION = 300
 
@@ -33,7 +33,7 @@ class Skill:
     for_model: bool = True  # False: only the user may start it
 
 
-def _split(text: str) -> tuple[dict, str]:
+def split_frontmatter(text: str) -> tuple[dict, str]:
     m = _FRONTMATTER.match(text.replace("\r\n", "\n"))
     if not m:
         return {}, text
@@ -47,13 +47,15 @@ def _split(text: str) -> tuple[dict, str]:
 
 
 class SkillStore:
-    def __init__(self, workdir) -> None:
+    def __init__(self, workdir, own: pathlib.Path | None = None) -> None:
         self.workdir = pathlib.Path(workdir)
+        self.own = own  # the named agent's skills folder: looked in first
         self.reload()
 
     def roots(self) -> list[pathlib.Path]:
         extra = [p for p in os.environ.get("KAS_SKILL_DIRS", "").split(os.pathsep) if p]
         return [
+            *([self.own] if self.own else []),
             self.workdir / ".kas" / "skills",
             self.workdir / ".claude" / "skills",
             trust.user_dir() / "skills",
@@ -68,12 +70,12 @@ class SkillStore:
         for root in self.roots():
             for path in sorted(root.glob("*/SKILL.md")):
                 try:
-                    meta, body = _split(path.read_text(encoding="utf-8"))
+                    meta, body = split_frontmatter(path.read_text(encoding="utf-8"))
                 except (OSError, UnicodeDecodeError) as exc:
                     self.problems.append(f"{path}: {exc}")
                     continue
                 name = str(meta.get("name") or path.parent.name).strip()
-                if not _NAME.fullmatch(name):
+                if not NAME.fullmatch(name):
                     self.problems.append(f"{path}: bad skill name {name!r}")
                     continue
                 first_line = next((ln.strip("# ") for ln in body.splitlines() if ln.strip()), "")
@@ -91,7 +93,7 @@ class SkillStore:
         skill = self.skills.get(name)
         if skill is None:
             return None
-        _, body = _split(skill.path.read_text(encoding="utf-8"))
+        _, body = split_frontmatter(skill.path.read_text(encoding="utf-8"))
         if "$ARGUMENTS" in body:
             body = body.replace("$ARGUMENTS", args)
         elif args:

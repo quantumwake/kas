@@ -9,7 +9,8 @@ from .base import Command
 
 class FxCommand(Command):
     name = "/fx"
-    summary = "control the ambient fx bar (browse, speed, pin, on/off)"
+    summary = "change the animation bar"
+    group = "Look"
     usage = "[browse|on|off|auto|speed <x>|<name>|list]"
     subcommands = (
         ("browse", "flip through effects live — Tab/Space next, Enter keep, Esc cancel"),

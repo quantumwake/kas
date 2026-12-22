@@ -166,7 +166,7 @@ CAPS: list[dict] = [
         "label": "Text → image (FLUX / mflux)",
         "enables": "generate_image tool (--art)",
         "module": "mflux",
-        "pkgs": ["mflux"],
+        "pkgs": ["mflux>=0.18"],
         "tools": [],
         "gpus": ["metal"],
     },

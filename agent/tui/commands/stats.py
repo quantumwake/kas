@@ -5,7 +5,8 @@ from .base import Command
 
 class StatsCommand(Command):
     name = "/stats"
-    summary = "toggle the live system / throughput panel"
+    summary = "show or hide speed, memory and context use"
+    group = "Chat"
 
     def run(self, app, arg: str) -> None:
         panel = app.query_one("#topstats")

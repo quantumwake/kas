@@ -7,6 +7,7 @@ from .base import Command
 class SubagentCommand(Command):
     name = "/subagent"
     summary = "watch a subagent's transcript (/subagents lists them)"
+    group = "Agent"
     usage = "<n>"
 
     def match(self, text: str) -> str | None:

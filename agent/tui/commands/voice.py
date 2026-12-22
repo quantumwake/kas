@@ -14,7 +14,8 @@ from .base import Command
 
 class VoiceCommand(Command):
     name = "/voice"
-    summary = "voice controls: dialect/voice, pitch, speed, fx"
+    summary = "choose and tune the voice"
+    group = "Images and voice"
     usage = "[<voice-id> | list | pitch <±semitones> | speed <0.5-2.0> | fx <preset> | test]"
     subcommands = (
         ("list", "list installed Kokoro voices by dialect"),

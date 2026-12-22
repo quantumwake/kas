@@ -36,9 +36,9 @@ from .io import TuiIO
 from .loops import WorkerLoops
 from .stats import StatsPanel
 from .viz import VizModes
-from .widgets import Composer, PasteInput, SelectableRichLog
+from .widgets import CommandMenu, Composer, PasteInput, SelectableRichLog
 
-PLACEHOLDER = "task or steering · / for commands (Tab completes, /help) · exit"
+PLACEHOLDER = "ask for something, or type / for commands"
 
 
 def _is_json(text: str) -> bool:
@@ -83,6 +83,7 @@ class AgentApp(CommandHandler, StatsPanel, WorkerLoops, App):
         color: $foreground; display: none;
     }
     #status { height: 1; background: $surface; color: $accent; padding: 0 1; }
+    #menu { height: auto; background: $surface; padding: 0 1; display: none; }
     #fx { height: 1; background: $background; color: $foreground; padding: 0 1; }
     Input { dock: bottom; background: $surface; color: $foreground; border: none; }
     Input:focus { border: none; }
@@ -126,8 +127,8 @@ class AgentApp(CommandHandler, StatsPanel, WorkerLoops, App):
         net: bool = False,
         rag: bool = False,
         context_limit: int | None = None,
-        sandbox: bool = False,
         art: bool = False,
+        agent=None,
         theme: str = "amber",
         mdui: str = "off",  # off | md | rules | all  (experimental markdown UI)
         mouse_select: bool = True,
@@ -150,9 +151,9 @@ class AgentApp(CommandHandler, StatsPanel, WorkerLoops, App):
             net=net,
             rag=rag,
             context_limit=context_limit,
-            sandbox=sandbox,
             compact_at=compact_at,
             art=art,
+            agent=agent,
         )
         self.store = store or core.SessionStore(workdir)
         self.runner.hooks.session_id = self.store.id
@@ -200,6 +201,7 @@ class AgentApp(CommandHandler, StatsPanel, WorkerLoops, App):
         yield Static("", id="thinking")  # live reasoning pane (shown only while thinking)
         yield Static("", id="status")
         yield FxBar()
+        yield CommandMenu(id="menu")  # what matches the /command being typed
         yield PasteInput(
             placeholder=PLACEHOLDER,
             id="input",
@@ -380,6 +382,9 @@ class AgentApp(CommandHandler, StatsPanel, WorkerLoops, App):
         if len(self.screen_stack) > 1:
             self.screen.dismiss()
             return
+        if self.query_one("#menu").display:  # Esc puts the / menu away
+            self.query_one("#input").value = ""
+            return
         if self.busy:
             self.io.abort.set()
             # Aborting the stream only takes effect once tokens flow — a long
@@ -455,12 +460,12 @@ class AgentApp(CommandHandler, StatsPanel, WorkerLoops, App):
         self.query_one(Input).focus()
         from scripts.banner import tui_lines
 
-        for text, style in tui_lines(model=self.model, extra=f"workdir {self.workdir}"):
+        who = f"agent {self.runner.agent.name} · " if self.runner.agent else ""
+        for text, style in tui_lines(model=self.model, extra=f"{who}workdir {self.workdir}"):
             self.body_write(Text(text, style=style))
         self.body_write(
             Text(
-                "type a task; keep typing while it works to steer it · "
-                "y/N/a at confirmations · Ctrl+O to compose/paste multiline · / for commands",
+                "type a task · type more to steer it as it works · Esc stops it · / for commands",
                 style="#cc7000",
             )
         )

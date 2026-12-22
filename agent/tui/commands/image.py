@@ -19,7 +19,8 @@ IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".heic")
 
 class ImageCommand(Command):
     name = "/image"
-    summary = "attach an image to the next message (path, or clipboard on macOS)"
+    summary = "attach an image to your next message"
+    group = "Images and voice"
     usage = "[<path>|install]"
     subcommands = (("install", "install mlx-vlm for image→text (vision models)"),)
 

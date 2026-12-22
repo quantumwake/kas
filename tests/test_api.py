@@ -50,10 +50,12 @@ class FakeEngine:
 async def main() -> None:
     app_module.engine = FakeEngine()
     transport = httpx.ASGITransport(app=app_module.app)
+    # the SDK takes a client from its own HTTP package: httpx in SDK 1, httpx2 in SDK 2
+    sdk_http = sys.modules[anthropic.DefaultAsyncHttpxClient.__mro__[1].__module__.split(".")[0]]
     client = anthropic.AsyncAnthropic(
         base_url="http://test",
         api_key="local",
-        http_client=httpx.AsyncClient(transport=transport),
+        http_client=sdk_http.AsyncClient(transport=sdk_http.ASGITransport(app=app_module.app)),
         max_retries=0,
     )
     kwargs = dict(

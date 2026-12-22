@@ -182,6 +182,51 @@ class Composer(ModalScreen):
             self.app.stage_paste(self._text)
 
 
+class CommandMenu(Static):
+    """The commands that match what's typed after "/", above the input. ↑/↓ pick a
+    row, Enter runs it, Tab fills it in; with nothing picked the keys keep their
+    usual meaning."""
+
+    ROWS = 8
+
+    def __init__(self, **kw) -> None:
+        super().__init__("", **kw)
+        self._rows: list[tuple[str, str]] = []
+        self._at = -1
+
+    def show_for(self, typed: str, rows: list[tuple[str, str]]) -> None:
+        typed = typed.lower()
+        on = typed.startswith("/") and " " not in typed
+        self._rows = [r for r in rows if r[0].startswith(typed)] if on else []
+        self._at = -1
+        self._draw()
+
+    def move(self, step: int) -> bool:
+        """False when there is no menu, so the key can do its normal job."""
+        if not self._rows:
+            return False
+        self._at = (self._at + step) % len(self._rows) if self._at >= 0 else min(step, 0)
+        self._at %= len(self._rows)
+        self._draw()
+        return True
+
+    def picked(self) -> str | None:
+        return self._rows[self._at][0] if self._rows and self._at >= 0 else None
+
+    def _draw(self) -> None:
+        self.display = bool(self._rows)
+        first = max(0, self._at - self.ROWS + 1)
+        shown = self._rows[first : first + self.ROWS]
+        width = max((len(name) for name, _ in shown), default=0)
+        out = Text(no_wrap=True, overflow="ellipsis")
+        for i, (name, summary) in enumerate(shown, first):
+            style = "reverse" if i == self._at else ""
+            out.append(f"{name.ljust(width)}  {summary}\n", style=style)
+        left = len(self._rows) - first - len(shown)
+        out.append(f"↑↓ choose · Enter run · Tab fill in{f' · {left} more' if left else ''}", "dim")
+        self.update(out)
+
+
 class PasteInput(Input):
     """Single-line Input that doesn't shred a big/multiline paste.
 
@@ -216,13 +261,26 @@ class PasteInput(Input):
             elif event.key in ("shift+tab", "left", "up"):
                 self.app.fx_browse_step(-1)
             return
+        menu = self.app.query_one(CommandMenu)
+        if event.key in ("up", "down"):
+            if menu.move(1 if event.key == "down" else -1):
+                event.stop()
+                event.prevent_default()
+            return
+        if event.key == "enter" and (picked := menu.picked()):
+            self.value = picked  # then submitted as if typed
+            return
         # Tab autocompletes a /command (shell-style: extend to the shared prefix,
         # then list the options). Handled here so it beats focus-navigation.
         if event.key == "tab" and not getattr(self.app, "confirming", False):
             if self.value.startswith("/"):
                 event.stop()
                 event.prevent_default()
-                self._tab_complete()
+                if picked := menu.picked():
+                    self.value = picked + " "
+                    self.cursor_position = len(self.value)
+                else:
+                    self._tab_complete()
             return
         # During a command-confirmation, a single y / n / a answers it (no Enter)
         # and is NOT typed into the field. Handled here (the focused widget) so it

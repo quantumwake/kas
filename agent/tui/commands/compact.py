@@ -5,7 +5,8 @@ from .base import Command
 
 class CompactCommand(Command):
     name = "/compact"
-    summary = "summarise the conversation to reclaim context"
+    summary = "shorten the conversation to free up context"
+    group = "Chat"
 
     def run(self, app, arg: str) -> None:
         if app.busy:

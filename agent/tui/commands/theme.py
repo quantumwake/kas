@@ -5,7 +5,8 @@ from .base import Command
 
 class ThemeCommand(Command):
     name = "/theme"
-    summary = "reskin the whole UI (amber, matrix, ice, …)"
+    summary = "change the colours"
+    group = "Look"
     usage = "<name>"
 
     def run(self, app, arg: str) -> None:

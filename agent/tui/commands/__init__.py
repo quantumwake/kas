@@ -10,13 +10,13 @@ line in REGISTRY; the dispatcher and AgentApp don't change.
 from rich.text import Text
 from textual.widgets import Input
 
-from .ai_wellbeing import AiWellbeingCommand
+from ..widgets import CommandMenu
 from .art import ArtCommand
 from .compact import CompactCommand
 from .converse import ConverseCommand
 from .ctx import CtxCommand
 from .fx import FxCommand
-from .help import HelpCommand
+from .help import GROUPS, HelpCommand
 from .hooks import HooksCommand
 from .image import ImageCommand
 from .kv import KvCommand
@@ -25,7 +25,6 @@ from .memory import MemoryCommand
 from .model import ModelCommand
 from .models import ModelsCommand
 from .pause import PauseCommand
-from .sandbox import SandboxCommand
 from .say import SayCommand
 from .self_skill import SelfSkillCommand
 from .show import ShowCommand
@@ -51,7 +50,6 @@ REGISTRY = [
     SelfSkillCommand(),
     SkillsCommand(),
     HooksCommand(),
-    AiWellbeingCommand(),
     SpecCommand(),
     YoloCommand(),
     SubagentCommand(),
@@ -69,10 +67,9 @@ REGISTRY = [
     SayCommand(),
     VoiceCommand(),
     ConverseCommand(),
-    SandboxCommand(),
     StatusCommand(),
+    HelpCommand(),
 ]
-_HELP = HelpCommand()
 
 __all__ = ["CommandHandler", "REGISTRY", "command_completions"]
 
@@ -115,6 +112,17 @@ class CommandHandler:
             self._pastes = []
             text = f"{text}\n\n{blob}" if text else blob
         self._submit_message(text)
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "input":
+            for menu in self.query(CommandMenu):  # none while the app is closing
+                menu.show_for(event.value, self._menu_rows())
+
+    def _menu_rows(self) -> list[tuple[str, str]]:
+        """(name, summary) in /help order, then the skills."""
+        rows = [(c.name, c.summary) for g in GROUPS for c in REGISTRY if c.group == g]
+        skills = self.runner.skills.skills.values()
+        return rows + [(f"/{s.name}", f"skill: {s.description}") for s in skills]
 
     def _submit_message(self, text: str, typed: bool = True) -> None:
         """Send a finished user message: steer it in if the agent is busy, else
@@ -166,8 +174,8 @@ class CommandHandler:
         return " ".join(rest)
 
     def _dispatch_command(self, text: str) -> None:
-        """Route a /slash command to the first registry entry that matches; the
-        help line is the fallback for an unknown command."""
+        """Route a /slash command to the first registry entry that matches, then to
+        a skill of that name."""
         for cmd in REGISTRY:
             arg = cmd.match(text)
             if arg is not None:
@@ -179,4 +187,4 @@ class CommandHandler:
         if prompt is not None:
             self._submit_message(prompt, typed=False)
             return
-        _HELP.run(self, "")
+        HelpCommand.unknown(self, name)
