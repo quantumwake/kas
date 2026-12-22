@@ -103,9 +103,14 @@ def _size(path: pathlib.Path) -> int:
 
 def _failure_reason(logf: pathlib.Path, since: int) -> str:
     """Why the server we just spawned died: the last exception it logged."""
-    with open(logf, "rb") as f:
-        f.seek(since)
-        text = f.read().decode("utf-8", "replace")
+    # a server that died before it wrote a line leaves no log at all (a fresh
+    # machine has no ~/.kas/server.log yet): say so instead of crashing here
+    try:
+        with open(logf, "rb") as f:
+            f.seek(since)
+            text = f.read().decode("utf-8", "replace")
+    except OSError:
+        return "it stopped before it wrote a log"
     errors = re.findall(r"^(?:[\w.]+\.)?\w*(?:Error|Exception|Exit): .+$", text, re.M)
     if not errors:
         return "it stopped, or stalled, without saying why"
